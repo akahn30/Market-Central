@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest a Market Central feature
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem should this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What should the feature do?
+    validations:
+      required: true
+  - type: textarea
+    id: permissions
+    attributes:
+      label: Discord permissions or data involved
+      description: Mention any permissions, intents, or stored data the feature may need.
+    validations:
+      required: false
