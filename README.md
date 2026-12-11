@@ -13,9 +13,12 @@ Market Central is the first-party Discord community and marketplace bot. It cons
 - Staff-approved self-assign role menus.
 - Hourly community partner spotlights and a first-party in-server server directory.
 - Branded webhook creation and announcement embeds.
+- A password-protected web operations panel with live chat activity and safe channel announcements.
 
 ## Setup
 Run `/setup` to initialize welcome and tickets, then use `/community-status` and the feature-specific setup commands in [docs/COMMANDS.md](docs/COMMANDS.md). The bot uses the existing SQLite database on Railway's persistent `/app/data` volume. Marketplace and community tables are added without deleting existing ticket configuration or listings.
+
+To enable the private web panel, set a unique `PANEL_PASSWORD` of at least 14 characters. It listens on `127.0.0.1:8080` locally and automatically uses Railway's public interface and assigned port when deployed there; see [docs/SETUP.md](docs/SETUP.md#private-web-panel) for setup.
 
 ## Privileged intents
 The Developer Portal and Railway must both be configured for the features that need gateway data:
