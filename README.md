@@ -18,12 +18,14 @@ Market Central is the first-party Discord community and marketplace bot. It cons
 - Opt-in birthdays, scheduled community events with reminders, and reusable embed/welcome/rules templates.
 - A server-local virtual coin wallet with daily claims and a coin-flip mini-game.
 - Branded webhook creation and announcement embeds.
-- A password-protected web operations panel with live chat, ticket search and management, transcript viewing, announcement publishing, XP activity, check-ins, role visibility, guided community posts, retained event logs, and community analytics.
+- A password-protected web operations panel with live chat, ticket search and management, transcript viewing, announcement publishing, XP activity, check-ins, role visibility, guided community posts, retained event logs, community analytics, limited channel/role/member management, scheduled posts, member-join automations, bot name/status controls, configuration backup/restore, and a basic health score.
 
 ## Setup
 Run `/setup` to initialize welcome and tickets, then use `/community-status` and the feature-specific setup commands in [docs/COMMANDS.md](docs/COMMANDS.md). The bot uses the existing SQLite database on Railway's persistent `/app/data` volume. Marketplace and community tables are added without deleting existing ticket configuration or listings.
 
 To enable the private web panel, set a unique `PANEL_PASSWORD` of at least 14 characters. It listens on `127.0.0.1:8080` locally and automatically uses Railway's public interface and assigned port when deployed there; see [docs/SETUP.md](docs/SETUP.md#private-web-panel) for setup.
+
+The management section creates text channels and roles, and applies one role to up to 25 selected cached members. Scheduled announcements/reminders and member-join message automations are persisted in SQLite. Configuration backup/restore covers selected Market Central bot settings only; it is not a full Discord server backup.
 
 ## Privileged intents
 The Developer Portal and Railway must both be configured for the features that need gateway data:

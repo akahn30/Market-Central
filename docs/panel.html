@@ -252,6 +252,107 @@
           <p class="engagement-help">Members claim daily XP with <code>/daily</code>. Staff can set up leveling with <code>/levels setup</code>, rewards with <code>/levels reward</code>, and safe role menus with <code>/roles allow</code> and <code>/roles menu</code>.</p>
         </section>
 
+        <section id="management" class="panel management-panel" aria-labelledby="management-title">
+          <div class="tickets-heading">
+            <div>
+              <h2 id="management-title">Server management</h2>
+              <p>Manage selected channels, roles, member assignments, scheduled posts, and simple automations.</p>
+            </div>
+            <div class="health-score"><strong id="health-score">—</strong><span>server health</span></div>
+          </div>
+          <ul id="health-suggestions" class="health-suggestions" aria-live="polite"></ul>
+
+          <div class="management-grid">
+            <form id="create-channel-form" class="management-form">
+              <h3>Create a text channel</h3>
+              <label for="new-channel-name">Channel name</label>
+              <input id="new-channel-name" maxlength="100" required placeholder="announcements">
+              <button class="button button-primary" type="submit">Create channel</button>
+              <p id="create-channel-status" class="ticket-status-message" role="status"></p>
+            </form>
+            <form id="create-role-form" class="management-form">
+              <h3>Create a role</h3>
+              <label for="new-role-name">Role name</label>
+              <input id="new-role-name" maxlength="100" required placeholder="Community member">
+              <button class="button button-primary" type="submit">Create role</button>
+              <p id="create-role-status" class="ticket-status-message" role="status"></p>
+            </form>
+            <form id="bulk-role-form" class="management-form">
+              <h3>Assign a role to members</h3>
+              <label for="management-role-select">Role</label>
+              <select id="management-role-select" required></select>
+              <label for="management-member-select">Members <span class="field-hint">Choose up to 25</span></label>
+              <select id="management-member-select" multiple size="6" required></select>
+              <label for="management-role-action">Action</label>
+              <select id="management-role-action">
+                <option value="add">Add role</option>
+                <option value="remove">Remove role</option>
+              </select>
+              <button class="button button-primary" type="submit">Review and apply</button>
+              <p id="bulk-role-status" class="ticket-status-message" role="status"></p>
+            </form>
+            <form id="identity-form" class="management-form">
+              <h3>Bot name and status</h3>
+              <label for="bot-name">Bot name</label>
+              <input id="bot-name" maxlength="32" required>
+              <label for="bot-activity">Activity status</label>
+              <input id="bot-activity" maxlength="128" placeholder="Building community">
+              <button class="button button-primary" type="submit">Save bot identity</button>
+              <p id="identity-status" class="ticket-status-message" role="status"></p>
+              <p class="field-hint">Avatar changes and server-wide settings are not available here.</p>
+            </form>
+            <form id="schedule-form" class="management-form">
+              <h3>Schedule an announcement or reminder</h3>
+              <label for="schedule-type">Post type</label>
+              <select id="schedule-type">
+                <option value="announcement">Announcement</option>
+                <option value="reminder">Reminder</option>
+              </select>
+              <label for="schedule-channel">Channel</label>
+              <select id="schedule-channel" required></select>
+              <label for="schedule-title">Title <span class="field-hint">Required for announcements</span></label>
+              <input id="schedule-title" maxlength="200" placeholder="Community update">
+              <label for="schedule-content">Message</label>
+              <textarea id="schedule-content" maxlength="3500" rows="3" required></textarea>
+              <label for="schedule-time">Send at your local time</label>
+              <input id="schedule-time" type="datetime-local" required>
+              <button class="button button-primary" type="submit">Schedule post</button>
+              <p id="schedule-status" class="ticket-status-message" role="status"></p>
+              <ul id="scheduled-list" class="management-list"></ul>
+            </form>
+            <form id="automation-form" class="management-form">
+              <h3>When X happens, do Y</h3>
+              <label for="automation-trigger">When</label>
+              <select id="automation-trigger">
+                <option value="member_join">A member joins</option>
+              </select>
+              <label for="automation-channel">Post in</label>
+              <select id="automation-channel" required></select>
+              <label for="automation-content">Message</label>
+              <textarea id="automation-content" maxlength="500" rows="3" required
+                        placeholder="Welcome {member} to {server}!"></textarea>
+              <p class="field-hint">Use {member} and {server} as optional placeholders. Mentions will not notify.</p>
+              <button class="button button-primary" type="submit">Save automation</button>
+              <p id="automation-status" class="ticket-status-message" role="status"></p>
+              <ul id="automation-list" class="management-list"></ul>
+            </form>
+            <div class="management-form backup-form">
+              <h3>Configuration backup</h3>
+              <p>Export and restore Market Central bot settings only. This does not back up Discord channels, members, messages, roles, or server configuration.</p>
+              <a id="backup-download" class="ticket-action" href="/api/backup">Download configuration</a>
+              <label for="backup-json">Restore a configuration file</label>
+              <textarea id="backup-json" rows="5" maxlength="16000"
+                        placeholder="Paste a Market Central configuration backup"></textarea>
+              <p id="backup-preview" class="field-hint" aria-live="polite">
+                The restore preview will list which settings tables will be merged.
+              </p>
+              <button id="backup-restore" class="button button-primary" type="button">Review restore</button>
+              <p id="backup-status" class="ticket-status-message" role="status"></p>
+            </div>
+          </div>
+          <p class="management-footnote">Bulk role changes require an explicit confirmation and are limited to 25 selected members. Discord permissions and role hierarchy still apply. Voice, emoji/sticker, and prune controls are not included.</p>
+        </section>
+
         <section id="tickets" class="panel tickets-panel" aria-labelledby="tickets-title">
           <div class="tickets-heading">
             <div>

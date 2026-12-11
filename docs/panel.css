@@ -184,6 +184,28 @@ ul.engagement-list { padding-left: 0; list-style: none; }
 .engagement-empty { color: var(--faint); font-size: 11px; list-style: none; }
 .engagement-help { margin: 17px 0 0; padding-top: 12px; border-top: 1px solid #ffffff0d; color: var(--faint); font-size: 10px; }
 .engagement-help code { color: #bad8ca; font-family: inherit; }
+.management-panel { margin-top: 15px; }
+.health-score { display: grid; justify-items: end; gap: 1px; min-width: 90px; color: var(--muted); font-size: 10px; }
+.health-score strong { color: var(--mint); font-size: 22px; line-height: 1.15; }
+.health-suggestions { display: flex; flex-wrap: wrap; gap: 7px; margin: 13px 0 0; padding: 0; list-style: none; }
+.health-suggestions li { padding: 5px 8px; border: 1px solid #30443c; border-radius: 4px; color: #bdcbc6; background: #79d4b00b; font-size: 10px; }
+.management-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
+.management-form { display: grid; align-content: start; gap: 7px; min-width: 0; padding: 14px; border: 1px solid #2a3a47; border-radius: 6px; background: #131f29; }
+.management-form h3 { margin: 0 0 3px; font-size: 12px; font-weight: 650; }
+.management-form label { margin-top: 3px; font-size: 10px; }
+.management-form input, .management-form select, .management-form textarea { min-height: 38px; font-size: 11px; }
+.management-form select[multiple] { min-height: 116px; padding: 6px 9px; }
+.management-form textarea { min-height: 78px; }
+.management-form .button { min-height: 36px; margin-top: 4px; font-size: 11px; }
+.management-form .ticket-status-message { margin: 0; }
+.management-form .field-hint { margin: 0; color: var(--faint); font-size: 10px; }
+.management-list { display: grid; gap: 6px; margin: 8px 0 0; padding: 0; list-style: none; }
+.management-list li { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding-top: 7px; border-top: 1px solid #ffffff0d; color: #bdc9ce; font-size: 10px; overflow-wrap: anywhere; }
+.management-list li span { min-width: 0; }
+.management-list .ticket-action { flex: 0 0 auto; min-height: 27px; }
+.backup-form p { margin: 0; color: var(--muted); font-size: 10px; }
+.backup-form .ticket-action { width: fit-content; color: var(--mint); text-decoration: none; line-height: 30px; }
+.management-footnote { margin: 13px 0 0; color: var(--faint); font-size: 10px; }
 .notice { margin-top: 14px; padding: 10px 12px; border: 1px solid #554b37; border-radius: 6px; color: #d3bf99; background: #e6bd770e; font-size: 11px; }
 .control-mark { display: grid; width: 29px; height: 29px; place-items: center; border: 1px solid #79d4b02a; border-radius: 6px; color: var(--mint); }
 .send-form { display: grid; gap: 8px; margin-top: 17px; }
@@ -278,6 +300,7 @@ ul.engagement-list { padding-left: 0; list-style: none; }
   .send-form { margin-top: 0; }
   .community-builder { grid-template-columns: minmax(0, 1fr) minmax(220px, .85fr); gap: 13px; }
   .engagement-lists { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 16px; }
+  .management-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ticket-tools { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ticket-tools > div:last-child { grid-column: 1 / -1; }
   .audit-channel-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -315,6 +338,8 @@ ul.engagement-list { padding-left: 0; list-style: none; }
   .engagement-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .engagement-metrics article:last-child { grid-column: 1 / -1; }
   .engagement-lists { grid-template-columns: minmax(0, 1fr); }
+  .management-grid { grid-template-columns: minmax(0, 1fr); }
+  .health-score { justify-items: start; }
   .tickets-heading { flex-direction: column; }
   .ticket-filters, .ticket-tools { grid-template-columns: minmax(0, 1fr); }
   .ticket-tools > div:last-child { grid-column: auto; }

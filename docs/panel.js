@@ -392,6 +392,158 @@
     updateCommunityPreview();
   }
 
+  function setManagementOptions(select, items, placeholder, multiple = false) {
+    const previous = multiple
+      ? new Set(Array.from(select.selectedOptions, (option) => option.value))
+      : new Set([select.value]);
+    select.replaceChildren();
+    if (!multiple) {
+      const empty = document.createElement("option");
+      empty.value = "";
+      empty.textContent = placeholder;
+      select.append(empty);
+    }
+    for (const item of items) {
+      const option = document.createElement("option");
+      option.value = item.id;
+      option.textContent = item.name;
+      select.append(option);
+      if (previous.has(item.id)) option.selected = true;
+    }
+    select.disabled = !items.length;
+  }
+
+  function renderManagementList(selector, items, emptyText, makeRow) {
+    const list = document.querySelector(selector);
+    list.replaceChildren();
+    if (!items.length) {
+      const empty = document.createElement("li");
+      empty.textContent = emptyText;
+      list.append(empty);
+      return;
+    }
+    for (const item of items) list.append(makeRow(item));
+  }
+
+  async function refreshManagement() {
+    if (app.hidden || !selectedGuild) return;
+    try {
+      const state = await request(
+        `/api/management?guild_id=${encodeURIComponent(selectedGuild)}`,
+      );
+      setManagementOptions(
+        document.querySelector("#schedule-channel"), state.channels || [],
+        "Choose a channel",
+      );
+      setManagementOptions(
+        document.querySelector("#automation-channel"), state.channels || [],
+        "Choose a channel",
+      );
+      setManagementOptions(
+        document.querySelector("#management-role-select"), state.roles || [],
+        "Choose a role",
+      );
+      setManagementOptions(
+        document.querySelector("#management-member-select"), state.members || [],
+        state.members?.length ? "" : "No cached members",
+        true,
+      );
+      document.querySelector("#health-score").textContent = `${state.health.score}/100`;
+      if (!state.members_intent_enabled && !state.members?.length) {
+        document.querySelector("#bulk-role-status").textContent =
+          "No members are cached. Enable Server Members Intent to load member lists.";
+      } else if (state.members_limited) {
+        document.querySelector("#bulk-role-status").textContent =
+          "Only the first 200 cached members are shown.";
+      } else {
+        document.querySelector("#bulk-role-status").textContent = "";
+      }
+      renderManagementList(
+        "#health-suggestions", (state.health.suggestions || []).map((text) => ({ text })),
+        "No health suggestions.", (item) => {
+          const row = document.createElement("li");
+          row.textContent = item.text;
+          return row;
+        },
+      );
+      const botNameField = document.querySelector("#bot-name");
+      if (document.activeElement !== botNameField) botNameField.value = state.bot_name;
+      document.querySelector("#backup-download").href =
+        `/api/backup?guild_id=${encodeURIComponent(selectedGuild)}`;
+      const channelName = (id) => state.channels.find((item) => item.id === String(id))?.name ||
+        "Unavailable channel";
+      renderManagementList(
+        "#scheduled-list", state.scheduled || [], "No scheduled posts.",
+        (item) => {
+          const row = document.createElement("li");
+          const description = document.createElement("span");
+          description.textContent =
+            `${item.status}: ${item.action_type} ${item.title || item.content} · #${channelName(item.channel_id)} · ${new Date(item.run_at).toLocaleString()}`;
+          row.append(description);
+          if (item.status === "pending") {
+            const cancel = document.createElement("button");
+            cancel.type = "button";
+            cancel.className = "ticket-action danger";
+            cancel.textContent = "Cancel";
+            cancel.addEventListener("click", async () => {
+              if (!window.confirm(`Cancel scheduled post "${item.title || item.content}"?`)) {
+                return;
+              }
+              try {
+                await request("/api/manage/schedule/delete", {
+                  method: "POST",
+                  body: JSON.stringify({
+                    guild_id: selectedGuild,
+                    action_id: Number(item.action_id),
+                    confirm: true,
+                  }),
+                });
+                await refreshManagement();
+              } catch (error) {
+                showToast(error.message);
+              }
+            });
+            row.append(cancel);
+          }
+          return row;
+        },
+      );
+      renderManagementList(
+        "#automation-list", state.automations || [], "No automations configured.",
+        (item) => {
+          const row = document.createElement("li");
+          const description = document.createElement("span");
+          description.textContent =
+            `When a member joins, post in #${channelName(item.channel_id)}: ${item.content}`;
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "ticket-action danger";
+          remove.textContent = "Remove";
+          remove.addEventListener("click", async () => {
+            if (!window.confirm("Remove this member-join automation?")) return;
+            try {
+              await request("/api/manage/automation/delete", {
+                method: "POST",
+                body: JSON.stringify({
+                  guild_id: selectedGuild,
+                  automation_id: Number(item.automation_id),
+                  confirm: true,
+                }),
+              });
+              await refreshManagement();
+            } catch (error) {
+              showToast(error.message);
+            }
+          });
+          row.append(description, remove);
+          return row;
+        },
+      );
+    } catch (error) {
+      if (error.status === 401) setSignedIn(false);
+    }
+  }
+
   async function refreshState() {
     if (app.hidden) return;
     try {
@@ -423,6 +575,7 @@
       updateCommunityPreview();
       renderEngagement(state.engagement);
       refreshAudit();
+      refreshManagement();
     } catch (error) {
       if (error.status === 401) {
         setSignedIn(false);
@@ -750,6 +903,222 @@
     refreshMessages();
     refreshTickets();
     refreshAudit();
+    refreshManagement();
+  });
+
+  async function submitManagementForm(form, path, body, statusSelector, successMessage) {
+    const status = document.querySelector(statusSelector);
+    const button = form.querySelector("button[type='submit']");
+    if (button) button.disabled = true;
+    status.textContent = "";
+    status.classList.remove("error");
+    try {
+      await request(path, { method: "POST", body: JSON.stringify(body) });
+      status.textContent = successMessage;
+      showToast(successMessage);
+      await refreshState();
+      await refreshManagement();
+    } catch (error) {
+      status.textContent = error.message;
+      status.classList.add("error");
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  document.querySelector("#create-channel-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    submitManagementForm(
+      form, "/api/manage/create_channel",
+      { guild_id: selectedGuild, name: document.querySelector("#new-channel-name").value },
+      "#create-channel-status", "Text channel created.",
+    );
+  });
+
+  document.querySelector("#create-role-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    submitManagementForm(
+      form, "/api/manage/create_role",
+      { guild_id: selectedGuild, name: document.querySelector("#new-role-name").value },
+      "#create-role-status", "Role created.",
+    );
+  });
+
+  document.querySelector("#bulk-role-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const members = Array.from(
+      document.querySelector("#management-member-select").selectedOptions,
+    );
+    if (!members.length || members.length > 25) {
+      const status = document.querySelector("#bulk-role-status");
+      status.textContent = "Select between 1 and 25 members.";
+      status.classList.add("error");
+      return;
+    }
+    const role = document.querySelector("#management-role-select");
+    const action = document.querySelector("#management-role-action").value;
+    const actionLabel = action === "add" ? "add" : "remove";
+    const names = members.map((member) => member.textContent).join(", ");
+    if (!window.confirm(`Confirm ${actionLabel} role "${role.selectedOptions[0]?.textContent}" for ${members.length} member(s): ${names}?`)) {
+      return;
+    }
+    submitManagementForm(
+      event.currentTarget, "/api/manage/member_roles",
+      {
+        guild_id: selectedGuild,
+        role_id: role.value,
+        member_ids: members.map((member) => member.value),
+        action,
+        confirm: true,
+      },
+      "#bulk-role-status", "Bulk role update completed.",
+    );
+  });
+
+  document.querySelector("#identity-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    submitManagementForm(
+      form, "/api/manage/identity",
+      {
+        guild_id: selectedGuild,
+        name: document.querySelector("#bot-name").value,
+        status: document.querySelector("#bot-activity").value,
+      },
+      "#identity-status", "Bot name and status updated.",
+    );
+  });
+
+  document.querySelector("#schedule-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const runAt = document.querySelector("#schedule-time").value;
+    if (!runAt) return;
+    const form = event.currentTarget;
+    submitManagementForm(
+      form, "/api/manage/schedule",
+      {
+        guild_id: selectedGuild,
+        action_type: document.querySelector("#schedule-type").value,
+        channel_id: document.querySelector("#schedule-channel").value,
+        title: document.querySelector("#schedule-title").value,
+        content: document.querySelector("#schedule-content").value,
+        run_at: new Date(runAt).toISOString(),
+      },
+      "#schedule-status", "Post scheduled.",
+    );
+  });
+
+  document.querySelector("#automation-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    submitManagementForm(
+      form, "/api/manage/automation",
+      {
+        guild_id: selectedGuild,
+        trigger: document.querySelector("#automation-trigger").value,
+        channel_id: document.querySelector("#automation-channel").value,
+        content: document.querySelector("#automation-content").value,
+      },
+      "#automation-status", "Automation saved.",
+    );
+  });
+
+  document.querySelector("#backup-download").addEventListener("click", (event) => {
+    if (!selectedGuild) {
+      event.preventDefault();
+      showToast("Choose a server before creating a backup.");
+    }
+  });
+
+  document.querySelector("#backup-json").addEventListener("input", (event) => {
+    const preview = document.querySelector("#backup-preview");
+    try {
+      const backup = JSON.parse(event.currentTarget.value);
+      if (
+        backup.format !== "market-central-config" ||
+        backup.version !== 1 ||
+        backup.guild_id !== selectedGuild ||
+        !backup.tables ||
+        typeof backup.tables !== "object" ||
+        Array.isArray(backup.tables)
+      ) {
+        preview.textContent = "Choose a version 1 backup for the selected server.";
+        return;
+      }
+      const entries = Object.entries(backup.tables)
+        .filter(([, rows]) => Array.isArray(rows) && rows.length)
+        .map(([table, rows]) => `${table.replaceAll("_", " ")} (${rows.length})`);
+      preview.textContent = entries.length
+        ? `Merge ${entries.join(", ")} for server ${selectedGuild}. Unlisted settings will be kept.`
+        : "This backup contains no settings to restore.";
+    } catch {
+      preview.textContent = "Paste a valid configuration JSON file to preview its contents.";
+    }
+  });
+
+  document.querySelector("#backup-restore").addEventListener("click", async (event) => {
+    const status = document.querySelector("#backup-status");
+    const backup = document.querySelector("#backup-json").value;
+    if (!backup.trim()) {
+      status.textContent = "Paste a configuration backup first.";
+      status.classList.add("error");
+      return;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(backup);
+    } catch {
+      status.textContent = "The configuration backup is not valid JSON.";
+      status.classList.add("error");
+      return;
+    }
+    if (
+      parsed.format !== "market-central-config" ||
+      parsed.version !== 1 ||
+      parsed.guild_id !== selectedGuild ||
+      !parsed.tables ||
+      typeof parsed.tables !== "object" ||
+      Array.isArray(parsed.tables)
+    ) {
+      status.textContent = "Choose a version 1 backup for the selected server.";
+      status.classList.add("error");
+      return;
+    }
+    const entries = Object.entries(parsed.tables)
+      .filter(([, rows]) => Array.isArray(rows) && rows.length)
+      .map(([table, rows]) => `${table} (${rows.length} row(s))`);
+    if (!entries.length) {
+      status.textContent = "This backup contains no settings to restore.";
+      status.classList.add("error");
+      return;
+    }
+    if (!window.confirm(
+      `Restore ${entries.join(", ")} for server ${selectedGuild}? ` +
+      "Matching settings will be merged; omitted settings and Discord server content stay unchanged.",
+    )) {
+      return;
+    }
+    const button = event.currentTarget;
+    button.disabled = true;
+    status.textContent = "";
+    status.classList.remove("error");
+    try {
+      await request("/api/management/restore", {
+        method: "POST",
+        body: JSON.stringify({ guild_id: selectedGuild, backup, confirm: true }),
+      });
+      status.textContent = "Configuration restored.";
+      showToast("Configuration restored.");
+      await refreshState();
+      await refreshManagement();
+    } catch (error) {
+      status.textContent = error.message;
+      status.classList.add("error");
+    } finally {
+      button.disabled = false;
+    }
   });
 
   document.querySelector("#audit-settings").addEventListener("submit", async (event) => {

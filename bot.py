@@ -520,6 +520,8 @@ class MarketCentralClient(discord.Client):
             log.warning("Web panel is disabled. Set a strong PANEL_PASSWORD to enable it.")
         if not self._weekly_audit_summaries.is_running():
             self._weekly_audit_summaries.start()
+        if not self._management_schedule.is_running():
+            self._management_schedule.start()
         await start_marketplace_expiry_task(self, DB_PATH, self._marketplace_update_listing)
         self.add_view(TicketPanelView())
         self.add_view(TicketCloseView())
@@ -543,6 +545,8 @@ class MarketCentralClient(discord.Client):
             web_panel.stop()
         if self._weekly_audit_summaries.is_running():
             self._weekly_audit_summaries.cancel()
+        if self._management_schedule.is_running():
+            self._management_schedule.cancel()
         await stop_marketplace_expiry_task(self)
         await stop_community_features(self)
         await super().close()
@@ -601,6 +605,16 @@ class MarketCentralClient(discord.Client):
                 mark_weekly_summary_sent(DB_PATH, guild.id, week_key)
             except (sqlite3.Error, discord.HTTPException, ValueError):
                 log.exception("Could not send weekly analytics summary for guild %s", guild.id)
+
+    @tasks.loop(seconds=30)
+    async def _management_schedule(self) -> None:
+        web_panel = getattr(self, "_web_panel", None)
+        if web_panel is not None:
+            await web_panel.run_due_scheduled_actions()
+
+    @_management_schedule.before_loop
+    async def _wait_for_management_schedule_ready(self) -> None:
+        await self.wait_until_ready()
 
     @tasks.loop(hours=1)
     async def _weekly_audit_summaries(self) -> None:
@@ -1007,6 +1021,12 @@ async def on_member_join(member: discord.Member) -> None:
                 await channel.send(embed=card, allowed_mentions=discord.AllowedMentions(users=[member]))
             except discord.HTTPException:
                 log.exception("Welcome message failed for member %s", member.id)
+    web_panel = getattr(client, "_web_panel", None)
+    if web_panel is not None:
+        try:
+            await web_panel.run_member_join_automations(member)
+        except discord.HTTPException:
+            log.exception("Member-join automation failed for member %s", member.id)
     community_handler = getattr(client, "_community_on_member_join", None)
     if community_handler is not None:
         await community_handler(member)

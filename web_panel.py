@@ -16,6 +16,7 @@ from collections import deque
 from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,6 +34,20 @@ from audit_service import (
     get_audit_settings,
     save_audit_settings,
 )
+from management_service import (
+    automations_for_trigger,
+    cancel_scheduled_action,
+    create_automation,
+    create_scheduled_action,
+    due_scheduled_actions,
+    export_guild_configuration,
+    finish_scheduled_action,
+    init_management_schema,
+    list_automations,
+    list_scheduled_actions,
+    remove_automation,
+    restore_guild_configuration,
+)
 from ticket_service import (
     find_ticket_by_id,
     get_ticket_transcript,
@@ -45,6 +60,7 @@ SESSION_COOKIE = "market_central_session"
 SESSION_TTL_SECONDS = 12 * 60 * 60
 MAX_REQUEST_BYTES = 16 * 1024
 MAX_MESSAGES = 200
+MAX_BULK_MEMBERS = 25
 
 
 def resolve_panel_binding(environ: Mapping[str, str] | None = None) -> tuple[str, int]:
@@ -90,6 +106,7 @@ class WebPanel:
         self.host = host
         self.port = port
         self.message_content_enabled = message_content_enabled
+        init_management_schema(self.db_path)
         self._sessions: dict[str, _Session] = {}
         self._failed_logins: dict[str, deque[float]] = {}
         self._messages: deque[dict[str, Any]] = deque(maxlen=MAX_MESSAGES)
@@ -327,6 +344,43 @@ class WebPanel:
                         output.getvalue(),
                         "text/csv; charset=utf-8",
                     )
+                elif path == "/api/management":
+                    if self._authorized() is None:
+                        return
+                    guild_id = parse_qs(urlsplit(self.path).query).get("guild_id", [""])[0]
+                    try:
+                        state = panel._management_state(guild_id)
+                    except ValueError as exc:
+                        self._json(400, {"error": str(exc)})
+                    except sqlite3.Error:
+                        log.exception("Could not read management tools")
+                        self._json(500, {"error": "Management tools could not be loaded."})
+                    else:
+                        self._json(200, state)
+                elif path == "/api/backup":
+                    if self._authorized() is None:
+                        return
+                    guild_id = parse_qs(urlsplit(self.path).query).get("guild_id", [""])[0]
+                    if (
+                        not guild_id.isdecimal()
+                        or panel.client.get_guild(int(guild_id)) is None
+                    ):
+                        self._json(400, {"error": "Choose a server available to the bot."})
+                        return
+                    try:
+                        backup = export_guild_configuration(panel.db_path, int(guild_id))
+                    except (sqlite3.Error, ValueError):
+                        log.exception("Could not export server configuration")
+                        self._json(
+                            500,
+                            {"error": "The configuration backup could not be prepared."},
+                        )
+                    else:
+                        self._download(
+                            f"market-central-config-{guild_id}.json",
+                            backup,
+                            "application/json; charset=utf-8",
+                        )
                 elif path == "/api/tickets/transcript":
                     if self._authorized() is None:
                         return
@@ -458,10 +512,16 @@ class WebPanel:
                         self._json(400, {"error": "Choose a valid text channel."})
                         return
                     if not isinstance(title, str) or not 1 <= len(title.strip()) <= 200:
-                        self._json(400, {"error": "Announcement titles must contain 1 to 200 characters."})
+                        self._json(
+                            400,
+                            {"error": "Announcement titles must contain 1 to 200 characters."},
+                        )
                         return
                     if not isinstance(message, str) or not 1 <= len(message.strip()) <= 3500:
-                        self._json(400, {"error": "Announcements must contain 1 to 3,500 characters."})
+                        self._json(
+                            400,
+                            {"error": "Announcements must contain 1 to 3,500 characters."},
+                        )
                         return
                     future = asyncio.run_coroutine_threadsafe(
                         panel._send_announcement(
@@ -527,6 +587,63 @@ class WebPanel:
                         self._json(500, {"error": "The log settings could not be saved."})
                     else:
                         self._json(200, {"saved": True})
+                elif path.startswith("/api/manage/"):
+                    session = self._require_write_auth()
+                    if session is None:
+                        return
+                    try:
+                        result = panel._manage_request(path, body)
+                    except ValueError as exc:
+                        self._json(400, {"error": str(exc)})
+                        return
+                    except sqlite3.Error:
+                        log.exception("Could not save dashboard management action")
+                        self._json(500, {"error": "The management change could not be saved."})
+                        return
+                    if asyncio.iscoroutine(result):
+                        future = asyncio.run_coroutine_threadsafe(result, panel.client.loop)
+                        try:
+                            result = future.result(timeout=30)
+                        except TimeoutError:
+                            self._json(502, {"error": "The Discord action timed out."})
+                            return
+                        except (discord.HTTPException, ValueError) as exc:
+                            self._json(
+                                400 if isinstance(exc, ValueError) else 502,
+                                {"error": str(exc) or "Discord could not apply that change."},
+                            )
+                            return
+                    self._json(200, result if isinstance(result, dict) else {"saved": True})
+                elif path == "/api/management/restore":
+                    session = self._require_write_auth()
+                    if session is None:
+                        return
+                    guild_id = body.get("guild_id")
+                    raw_backup = body.get("backup")
+                    if not isinstance(guild_id, str) or not guild_id.isdecimal():
+                        self._json(400, {"error": "Choose a valid server."})
+                        return
+                    if panel.client.get_guild(int(guild_id)) is None:
+                        self._json(404, {"error": "That server is not available to the bot."})
+                        return
+                    if body.get("confirm") is not True:
+                        self._json(400, {"error": "Confirm the configuration restore to continue."})
+                        return
+                    if not isinstance(raw_backup, str):
+                        self._json(400, {"error": "Select a valid configuration backup."})
+                        return
+                    try:
+                        panel._validate_backup_references(
+                            panel.client.get_guild(int(guild_id)), raw_backup,
+                        )
+                        restore_guild_configuration(panel.db_path, int(guild_id), raw_backup)
+                    except ValueError as exc:
+                        self._json(400, {"error": str(exc)})
+                    except sqlite3.Error:
+                        log.exception("Could not restore server configuration")
+                        self._json(500, {"error": "The configuration could not be restored."})
+                    else:
+                        self._json(200, {"restored": True})
                 else:
                     self._json(404, {"error": "Not found."})
 
@@ -632,6 +749,308 @@ class WebPanel:
             "engagement": self._engagement_state(selected),
             "message_content_enabled": self.message_content_enabled,
         }
+
+    @staticmethod
+    def _validate_backup_references(guild: Any, raw_backup: str) -> None:
+        try:
+            backup = json.loads(raw_backup)
+        except json.JSONDecodeError:
+            return
+        tables = backup.get("tables") if isinstance(backup, dict) else None
+        if not isinstance(tables, dict):
+            return
+        channel_fields = {
+            "welcome_channel_id", "panel_channel_id", "ticket_category_id",
+            "ticket_log_channel_id", "levels_channel_id", "referral_channel_id",
+            "voice_trigger_id", "voice_category_id", "mod_log_channel_id",
+            "partner_channel_id", "directory_channel_id", "intro_channel_id",
+            "starboard_channel_id", "birthday_channel_id", "weekly_channel_id",
+            "channel_id",
+        }
+        role_fields = {"staff_role_id", "onboarding_role_id"}
+        for records in tables.values():
+            if not isinstance(records, list):
+                continue
+            for record in records:
+                if not isinstance(record, dict):
+                    continue
+                for field in channel_fields:
+                    value = record.get(field)
+                    if value is None:
+                        continue
+                    if type(value) is not int or guild.get_channel(value) is None:
+                        raise ValueError(
+                            "The backup references a channel that is not in this server."
+                        )
+                for field in role_fields:
+                    value = record.get(field)
+                    if value is None:
+                        continue
+                    if type(value) is not int or guild.get_role(value) is None:
+                        raise ValueError(
+                            "The backup references a role that is not in this server."
+                        )
+
+    def _management_state(self, guild_id: str) -> dict[str, Any]:
+        if not guild_id.isdecimal():
+            return {
+                "guild_id": None, "channels": [], "roles": [], "members": [],
+                "automations": [], "scheduled": [],
+                "health": {"score": 0, "suggestions": []},
+            }
+        guild = self.client.get_guild(int(guild_id))
+        if guild is None:
+            raise ValueError("Choose a server available to the bot.")
+        roles = [
+            {"id": str(role.id), "name": role.name}
+            for role in guild.roles
+            if not role.is_default() and not role.managed
+        ]
+        members = [
+            {"id": str(member.id), "name": member.display_name}
+            for member in list(guild.members)[:200]
+            if not member.bot
+        ]
+        suggestions: list[str] = []
+        score = 100
+        if not self.client.is_ready():
+            score -= 35
+            suggestions.append("Reconnect the bot to Discord.")
+        if not getattr(getattr(guild, "me", None), "guild_permissions", None):
+            score -= 25
+            suggestions.append("Check the bot's server permissions.")
+        if not guild.text_channels:
+            score -= 15
+            suggestions.append("Create a text channel the bot can access.")
+        if not self.message_content_enabled:
+            score -= 10
+            suggestions.append("Enable Message Content Intent only if your features need it.")
+        if not suggestions:
+            suggestions.append("No immediate setup issues were detected.")
+        return {
+            "guild_id": str(guild.id),
+            "bot_name": str(self.client.user) if self.client.user else "Market Central",
+            "channels": [
+                {"id": str(channel.id), "name": channel.name}
+                for channel in guild.text_channels
+            ],
+            "roles": roles,
+            "members": members,
+            "members_limited": len(guild.members) > 200,
+            "members_intent_enabled": bool(
+                getattr(getattr(self.client, "intents", None), "members", False)
+            ),
+            "automations": list_automations(self.db_path, guild.id),
+            "scheduled": list_scheduled_actions(self.db_path, guild.id),
+            "health": {"score": max(0, score), "suggestions": suggestions},
+        }
+
+    def _manage_request(self, path: str, body: dict[str, Any]) -> Any:
+        guild_id = body.get("guild_id")
+        if not isinstance(guild_id, str) or not guild_id.isdecimal():
+            raise ValueError("Choose a valid server.")
+        guild = self.client.get_guild(int(guild_id))
+        if guild is None:
+            raise ValueError("Choose a server available to the bot.")
+
+        def text_channel(value: Any) -> discord.TextChannel:
+            if not isinstance(value, str) or not value.isdecimal():
+                raise ValueError("Choose a valid text channel.")
+            channel = guild.get_channel(int(value))
+            if not isinstance(channel, discord.TextChannel):
+                raise ValueError("Choose a text channel in the selected server.")
+            return channel
+
+        if path == "/api/manage/schedule":
+            channel = text_channel(body.get("channel_id"))
+            action_type = body.get("action_type")
+            title = body.get("title", "")
+            content = body.get("content")
+            run_at_raw = body.get("run_at")
+            if action_type not in {"announcement", "reminder"}:
+                raise ValueError("Choose an announcement or reminder.")
+            if not isinstance(title, str) or len(title.strip()) > 200:
+                raise ValueError("Titles must contain 1 to 200 characters.")
+            if not isinstance(content, str) or not 1 <= len(content.strip()) <= 3500:
+                raise ValueError("Scheduled messages must contain 1 to 3,500 characters.")
+            if action_type == "announcement" and not title.strip():
+                raise ValueError("Announcements need a title.")
+            if not isinstance(run_at_raw, str):
+                raise ValueError("Choose a valid date and time.")
+            try:
+                run_at = datetime.fromisoformat(run_at_raw.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError("Choose a valid date and time.") from exc
+            action_id = create_scheduled_action(
+                self.db_path, guild.id, channel.id, action_type,
+                title.strip(), content.strip(), run_at,
+            )
+            return {"scheduled": True, "action_id": action_id}
+        if path == "/api/manage/schedule/delete":
+            action_id = body.get("action_id")
+            if type(action_id) is not int or action_id < 1:
+                raise ValueError("Choose a valid scheduled post.")
+            if body.get("confirm") is not True:
+                raise ValueError("Confirm cancelling this scheduled post.")
+            if not cancel_scheduled_action(self.db_path, guild.id, action_id):
+                raise ValueError("That scheduled post is no longer pending.")
+            return {"cancelled": True}
+        if path == "/api/manage/automation":
+            channel = text_channel(body.get("channel_id"))
+            trigger = body.get("trigger")
+            content = body.get("content")
+            if not isinstance(content, str) or not 1 <= len(content.strip()) <= 500:
+                raise ValueError("Automation messages must contain 1 to 500 characters.")
+            automation_id = create_automation(
+                self.db_path, guild.id, channel.id, trigger, content.strip(),
+            )
+            return {"created": True, "automation_id": automation_id}
+        if path == "/api/manage/automation/delete":
+            automation_id = body.get("automation_id")
+            if type(automation_id) is not int or automation_id < 1:
+                raise ValueError("Choose a valid automation.")
+            if body.get("confirm") is not True:
+                raise ValueError("Confirm removing this automation.")
+            if not remove_automation(self.db_path, guild.id, automation_id):
+                raise ValueError("That automation is no longer available.")
+            return {"deleted": True}
+        if path == "/api/manage/create_channel":
+            name = body.get("name")
+            if (
+                not isinstance(name, str) or not 1 <= len(name.strip()) <= 100
+                or not all(char.isalnum() or char in "-_" for char in name.strip())
+            ):
+                raise ValueError("Use 1 to 100 letters, numbers, hyphens, or underscores.")
+            if not guild.me or not guild.me.guild_permissions.manage_channels:
+                raise ValueError("The bot needs Manage Channels permission.")
+            return self._create_text_channel(guild, name.strip().lower())
+        if path == "/api/manage/create_role":
+            name = body.get("name")
+            if (
+                not isinstance(name, str) or not 1 <= len(name.strip()) <= 100
+                or not all(char.isalnum() or char in " -_" for char in name.strip())
+            ):
+                raise ValueError("Use 1 to 100 letters, numbers, spaces, hyphens, or underscores.")
+            if not guild.me or not guild.me.guild_permissions.manage_roles:
+                raise ValueError("The bot needs Manage Roles permission.")
+            return self._create_role(guild, name.strip())
+        if path == "/api/manage/member_roles":
+            role_id = body.get("role_id")
+            member_ids = body.get("member_ids")
+            action = body.get("action")
+            if not isinstance(role_id, str) or not role_id.isdecimal():
+                raise ValueError("Choose a valid role.")
+            role = guild.get_role(int(role_id))
+            if role is None or role.is_default() or role.managed:
+                raise ValueError("Choose a manageable role from this server.")
+            if action not in {"add", "remove"}:
+                raise ValueError("Choose whether to add or remove the role.")
+            if not isinstance(member_ids, list) or not 1 <= len(member_ids) <= MAX_BULK_MEMBERS:
+                raise ValueError(f"Select between 1 and {MAX_BULK_MEMBERS} members.")
+            if any(
+                not isinstance(member_id, str) or not member_id.isdecimal()
+                for member_id in member_ids
+            ) or len(set(member_ids)) != len(member_ids):
+                raise ValueError("Select valid, unique members.")
+            if body.get("confirm") is not True:
+                raise ValueError("Confirm the bulk role change to continue.")
+            me = guild.me
+            if not me or not me.guild_permissions.manage_roles or role >= me.top_role:
+                raise ValueError("The bot cannot manage this role. Check its role hierarchy.")
+            members = [guild.get_member(int(member_id)) for member_id in member_ids]
+            if any(member is None or member.bot for member in members):
+                raise ValueError("Every selected member must be a human member of this server.")
+            if any(member.top_role >= me.top_role for member in members):
+                raise ValueError("The bot cannot manage selected members at or above its role.")
+            return self._apply_bulk_role(members, role, action)
+        if path == "/api/manage/identity":
+            name = body.get("name")
+            status = body.get("status")
+            if not isinstance(name, str) or not 2 <= len(name.strip()) <= 32:
+                raise ValueError("Bot names must contain 2 to 32 characters.")
+            if not isinstance(status, str) or len(status.strip()) > 128:
+                raise ValueError("Bot status must contain 0 to 128 characters.")
+            return self._update_bot_identity(name.strip(), status.strip())
+        raise ValueError("That management action is not supported.")
+
+    async def _create_text_channel(self, guild: Any, name: str) -> dict[str, Any]:
+        channel = await guild.create_text_channel(
+            name, reason="Created from the operations panel",
+        )
+        return {"created": True, "channel_id": str(channel.id), "name": channel.name}
+
+    async def _create_role(self, guild: Any, name: str) -> dict[str, Any]:
+        role = await guild.create_role(name=name, reason="Created from the operations panel")
+        return {"created": True, "role_id": str(role.id), "name": role.name}
+
+    async def _apply_bulk_role(
+        self, members: list[Any], role: Any, action: str,
+    ) -> dict[str, Any]:
+        results = await asyncio.gather(
+            *(
+                member.add_roles(role, reason="Dashboard bulk role update")
+                if action == "add"
+                else member.remove_roles(role, reason="Dashboard bulk role update")
+                for member in members
+            ),
+            return_exceptions=True,
+        )
+        updated = sum(not isinstance(result, BaseException) for result in results)
+        if updated != len(members):
+            raise ValueError(
+                f"Role updated for {updated} of {len(members)} selected members; "
+                "review server permissions and retry any remaining members."
+            )
+        return {"updated": updated}
+
+    async def _update_bot_identity(self, name: str, status: str) -> dict[str, Any]:
+        user = self.client.user
+        if user is None:
+            raise ValueError("The bot is not connected.")
+        if str(user) != name:
+            await user.edit(username=name)
+        activity = discord.Game(name=status) if status else None
+        await self.client.change_presence(activity=activity)
+        return {"updated": True}
+
+    async def run_due_scheduled_actions(self) -> None:
+        for action in due_scheduled_actions(self.db_path, datetime.now(UTC)):
+            guild = self.client.get_guild(int(action["guild_id"]))
+            channel = guild.get_channel(int(action["channel_id"])) if guild else None
+            try:
+                if not isinstance(channel, discord.TextChannel):
+                    raise ValueError("The scheduled destination channel is unavailable.")
+                if action["action_type"] == "announcement":
+                    await self._send_announcement(
+                        int(action["guild_id"]), int(action["channel_id"]),
+                        action["title"], action["content"],
+                    )
+                else:
+                    await self._send_message(
+                        int(action["guild_id"]), int(action["channel_id"]), action["content"],
+                    )
+            except (discord.HTTPException, ValueError):
+                log.exception("Scheduled dashboard action %s failed", action["action_id"])
+                finish_scheduled_action(self.db_path, int(action["action_id"]), "failed")
+            else:
+                finish_scheduled_action(self.db_path, int(action["action_id"]), "sent")
+
+    async def run_member_join_automations(self, member: Any) -> None:
+        for automation in automations_for_trigger(
+            self.db_path, member.guild.id, "member_join",
+        ):
+            channel = member.guild.get_channel(int(automation["channel_id"]))
+            if not isinstance(channel, discord.TextChannel):
+                continue
+            content = automation["content"].replace("{member}", member.display_name)
+            content = content.replace("{server}", member.guild.name)
+            try:
+                await channel.send(content, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                log.exception(
+                    "Member-join automation failed in guild %s",
+                    member.guild.id,
+                )
 
     def _logging_state(self, guild_id: str) -> dict[str, Any]:
         if not guild_id.isdecimal():
