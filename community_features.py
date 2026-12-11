@@ -1,9 +1,7 @@
-"""First-party community replacements for Market Central's former Discord bots.
+"""First-party community features for Market Central's Discord bot.
 
-The module intentionally keeps moderation, leveling, referrals, temporary voice,
-self-roles, partner rotation and server-directory tools in the existing SQLite DB.
-It does not manage or expose webhook tokens, process payments, or claim to post to
-third-party discovery networks.
+The module keeps community settings and records in SQLite. Virtual coins have no
+cash value; external social feeds and music providers are intentionally not implied.
 """
 from __future__ import annotations
 
@@ -31,7 +29,8 @@ CONFIG_COLUMNS = {
     "voice_category_id", "voice_user_limit", "mod_log_channel_id", "automod_enabled",
     "partner_channel_id", "directory_channel_id", "directory_invite",
     "directory_description", "directory_last_bump", "onboarding_role_id",
-    "intro_channel_id",
+    "intro_channel_id", "starboard_channel_id", "starboard_threshold",
+    "birthday_channel_id",
 }
 
 
@@ -225,11 +224,297 @@ def init_community_db(db_path: str | Path) -> None:
                 last_sent_at TEXT,
                 UNIQUE(guild_id,name)
             );
+            CREATE TABLE IF NOT EXISTS community_starboard(
+                source_message_id INTEGER PRIMARY KEY,
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                starboard_message_id INTEGER NOT NULL,
+                star_count INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS community_sticky(
+                channel_id INTEGER PRIMARY KEY,
+                guild_id INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                message_id INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS community_auto_threads(
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY(guild_id,channel_id)
+            );
+            CREATE TABLE IF NOT EXISTS community_birthdays(
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                month INTEGER NOT NULL,
+                day INTEGER NOT NULL,
+                last_announced_year INTEGER,
+                PRIMARY KEY(guild_id,user_id)
+            );
+            CREATE TABLE IF NOT EXISTS community_events(
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                creator_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                starts_at TEXT NOT NULL,
+                reminder_sent INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS community_events_due_idx
+                ON community_events(reminder_sent,starts_at);
+            CREATE TABLE IF NOT EXISTS community_economy(
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                coins INTEGER NOT NULL DEFAULT 0,
+                last_daily TEXT,
+                PRIMARY KEY(guild_id,user_id)
+            );
+            CREATE TABLE IF NOT EXISTS community_templates(
+                template_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                UNIQUE(guild_id,kind,name)
+            );
         """)
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(community_config)")}
-        for column in ("onboarding_role_id", "intro_channel_id"):
+        for column, definition in (
+            ("onboarding_role_id", "INTEGER"),
+            ("intro_channel_id", "INTEGER"),
+            ("starboard_channel_id", "INTEGER"),
+            ("starboard_threshold", "INTEGER NOT NULL DEFAULT 3"),
+            ("birthday_channel_id", "INTEGER"),
+        ):
             if column not in columns:
-                conn.execute(f"ALTER TABLE community_config ADD COLUMN {column} INTEGER")
+                conn.execute(f"ALTER TABLE community_config ADD COLUMN {column} {definition}")
+
+
+def set_birthday(db_path: str | Path, guild_id: int, user_id: int,
+                 month: int, day: int) -> None:
+    date(2000, month, day)
+    with connect_db(db_path) as conn:
+        conn.execute(
+            "INSERT INTO community_birthdays(guild_id,user_id,month,day,last_announced_year) "
+            "VALUES(?,?,?,?,NULL) ON CONFLICT(guild_id,user_id) DO UPDATE SET "
+            "month=excluded.month,day=excluded.day,last_announced_year=NULL",
+            (guild_id, user_id, month, day),
+        )
+
+
+def clear_birthday(db_path: str | Path, guild_id: int, user_id: int) -> bool:
+    with connect_db(db_path) as conn:
+        cursor = conn.execute(
+            "DELETE FROM community_birthdays WHERE guild_id=? AND user_id=?",
+            (guild_id, user_id),
+        )
+        return cursor.rowcount > 0
+
+
+def birthdays_due(db_path: str | Path, guild_id: int, on_date: date) -> list[int]:
+    with connect_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT user_id FROM community_birthdays WHERE guild_id=? AND month=? AND day=? "
+            "AND (last_announced_year IS NULL OR last_announced_year<>?)",
+            (guild_id, on_date.month, on_date.day, on_date.year),
+        ).fetchall()
+    return [int(row["user_id"]) for row in rows]
+
+
+def mark_birthday_announced(db_path: str | Path, guild_id: int, user_id: int,
+                            year: int) -> None:
+    with connect_db(db_path) as conn:
+        conn.execute(
+            "UPDATE community_birthdays SET last_announced_year=? WHERE guild_id=? AND user_id=?",
+            (year, guild_id, user_id),
+        )
+
+
+def add_community_event(
+    db_path: str | Path, guild_id: int, creator_id: int, channel_id: int,
+    title: str, starts_at: datetime, now: datetime | None = None,
+) -> int:
+    if starts_at.tzinfo is None or starts_at.utcoffset() is None:
+        raise ValueError("Event time must include a timezone.")
+    current = now or utc_now()
+    if current.tzinfo is None or current.utcoffset() is None:
+        raise ValueError("Current time must include a timezone.")
+    starts_utc = starts_at.astimezone(timezone.utc)
+    if starts_utc <= current.astimezone(timezone.utc):
+        raise ValueError("Event time must be in the future.")
+    with connect_db(db_path) as conn:
+        cursor = conn.execute(
+            "INSERT INTO community_events(guild_id,creator_id,channel_id,title,starts_at) "
+            "VALUES(?,?,?,?,?)",
+            (guild_id, creator_id, channel_id, title[:100], starts_utc.isoformat()),
+        )
+        return int(cursor.lastrowid)
+
+
+def list_community_events(
+    db_path: str | Path, guild_id: int, now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    current = now or utc_now()
+    if current.tzinfo is None or current.utcoffset() is None:
+        raise ValueError("Current time must include a timezone.")
+    with connect_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM community_events WHERE guild_id=? AND starts_at>=? "
+            "ORDER BY starts_at LIMIT 20",
+            (guild_id, current.astimezone(timezone.utc).isoformat()),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def due_community_events(
+    db_path: str | Path, now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    current = now or utc_now()
+    if current.tzinfo is None or current.utcoffset() is None:
+        raise ValueError("Current time must include a timezone.")
+    lower = (current.astimezone(timezone.utc) - timedelta(minutes=10)).isoformat()
+    upper = (current.astimezone(timezone.utc) + timedelta(minutes=10)).isoformat()
+    with connect_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM community_events WHERE reminder_sent=0 "
+            "AND starts_at>=? AND starts_at<=? ORDER BY starts_at",
+            (lower, upper),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def mark_event_reminder_sent(db_path: str | Path, event_id: int) -> None:
+    with connect_db(db_path) as conn:
+        conn.execute(
+            "UPDATE community_events SET reminder_sent=1 WHERE event_id=?",
+            (event_id,),
+        )
+
+
+def remove_community_event(db_path: str | Path, guild_id: int, event_id: int) -> bool:
+    with connect_db(db_path) as conn:
+        cursor = conn.execute(
+            "DELETE FROM community_events WHERE guild_id=? AND event_id=?",
+            (guild_id, event_id),
+        )
+        return cursor.rowcount > 0
+
+
+def economy_balance(db_path: str | Path, guild_id: int, user_id: int) -> int:
+    with connect_db(db_path) as conn:
+        row = conn.execute(
+            "SELECT coins FROM community_economy WHERE guild_id=? AND user_id=?",
+            (guild_id, user_id),
+        ).fetchone()
+    return int(row["coins"]) if row else 0
+
+
+def claim_economy_daily(
+    db_path: str | Path, guild_id: int, user_id: int, claimed_on: date | None = None,
+) -> dict[str, int | bool]:
+    today = (claimed_on or utc_now().date()).isoformat()
+    with connect_db(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT coins,last_daily FROM community_economy WHERE guild_id=? AND user_id=?",
+            (guild_id, user_id),
+        ).fetchone()
+        if row and row["last_daily"] == today:
+            return {"claimed": False, "coins": int(row["coins"]), "reward": 0}
+        balance = int(row["coins"]) if row else 0
+        balance += 100
+        conn.execute(
+            "INSERT INTO community_economy(guild_id,user_id,coins,last_daily) VALUES(?,?,?,?) "
+            "ON CONFLICT(guild_id,user_id) DO UPDATE SET coins=excluded.coins,last_daily=excluded.last_daily",
+            (guild_id, user_id, balance, today),
+        )
+    return {"claimed": True, "coins": balance, "reward": 100}
+
+
+def play_coinflip(
+    db_path: str | Path, guild_id: int, user_id: int, wager: int, choice: str, won: bool,
+) -> dict[str, int | bool]:
+    if not 1 <= wager <= 10_000:
+        raise ValueError("Wager must be between 1 and 10,000 coins.")
+    if choice not in {"heads", "tails"}:
+        raise ValueError("Choose heads or tails.")
+    with connect_db(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT coins FROM community_economy WHERE guild_id=? AND user_id=?",
+            (guild_id, user_id),
+        ).fetchone()
+        balance = int(row["coins"]) if row else 0
+        if balance < wager:
+            raise ValueError("You don't have enough coins for that wager.")
+        balance += wager if won else -wager
+        conn.execute(
+            "INSERT INTO community_economy(guild_id,user_id,coins) VALUES(?,?,?) "
+            "ON CONFLICT(guild_id,user_id) DO UPDATE SET coins=excluded.coins",
+            (guild_id, user_id, balance),
+        )
+    return {"won": won, "coins": balance}
+
+
+def save_community_template(
+    db_path: str | Path, guild_id: int, kind: str, name: str, title: str, body: str,
+) -> None:
+    if kind not in {"embed", "welcome", "rules"}:
+        raise ValueError("Template type must be embed, welcome, or rules.")
+    with connect_db(db_path) as conn:
+        conn.execute(
+            "INSERT INTO community_templates(guild_id,kind,name,title,body) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(guild_id,kind,name) DO UPDATE SET title=excluded.title,body=excluded.body",
+            (guild_id, kind, name[:50], title[:256], body[:4000]),
+        )
+
+
+def get_community_template(
+    db_path: str | Path, guild_id: int, name: str,
+) -> dict[str, Any] | None:
+    with connect_db(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM community_templates WHERE guild_id=? AND name=? COLLATE NOCASE "
+            "ORDER BY template_id LIMIT 1",
+            (guild_id, name),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def list_community_templates(db_path: str | Path, guild_id: int) -> list[dict[str, Any]]:
+    with connect_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT kind,name,title FROM community_templates WHERE guild_id=? "
+            "ORDER BY kind,name LIMIT 25",
+            (guild_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def set_sticky_message(
+    db_path: str | Path, guild_id: int, channel_id: int, content: str,
+) -> None:
+    with connect_db(db_path) as conn:
+        conn.execute(
+            "INSERT INTO community_sticky(channel_id,guild_id,content) VALUES(?,?,?) "
+            "ON CONFLICT(channel_id) DO UPDATE SET guild_id=excluded.guild_id,"
+            "content=excluded.content,message_id=NULL",
+            (channel_id, guild_id, content[:1800]),
+        )
+
+
+def remove_sticky_message(db_path: str | Path, guild_id: int, channel_id: int) -> int | None:
+    with connect_db(db_path) as conn:
+        row = conn.execute(
+            "SELECT message_id FROM community_sticky WHERE guild_id=? AND channel_id=?",
+            (guild_id, channel_id),
+        ).fetchone()
+        conn.execute(
+            "DELETE FROM community_sticky WHERE guild_id=? AND channel_id=?",
+            (guild_id, channel_id),
+        )
+    return int(row["message_id"]) if row and row["message_id"] else None
 
 
 def get_config(db_path: str | Path, guild_id: int) -> dict[str, Any]:
@@ -460,6 +745,85 @@ def register_community_features(
             ephemeral=True,
         )
 
+    @community.command(name="starboard", description="Configure the starboard channel and reaction threshold.")
+    @app_commands.default_permissions(manage_guild=True)
+    async def community_starboard(
+        interaction: discord.Interaction,
+        channel: discord.TextChannel,
+        threshold: app_commands.Range[int, 1, 25] = 3,
+    ) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this command inside the server.", ephemeral=True)
+            return
+        set_config(
+            db_path, interaction.guild.id,
+            starboard_channel_id=channel.id, starboard_threshold=int(threshold),
+        )
+        await interaction.response.send_message(
+            f"⭐ Starboard entries will appear in {channel.mention} after {threshold} star reaction(s).",
+            ephemeral=True,
+        )
+
+    @community.command(name="sticky-set", description="Keep a message at the bottom of a text channel.")
+    @app_commands.default_permissions(manage_guild=True)
+    async def community_sticky_set(
+        interaction: discord.Interaction,
+        channel: discord.TextChannel,
+        message: app_commands.Range[str, 1, 1800],
+    ) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this command inside the server.", ephemeral=True)
+            return
+        set_sticky_message(db_path, interaction.guild.id, channel.id, str(message))
+        await interaction.response.send_message(
+            f"Sticky message saved for {channel.mention}. It will repost after the next member message.",
+            ephemeral=True,
+        )
+
+    @community.command(name="sticky-remove", description="Remove a channel's sticky message.")
+    @app_commands.default_permissions(manage_guild=True)
+    async def community_sticky_remove(
+        interaction: discord.Interaction, channel: discord.TextChannel,
+    ) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this command inside the server.", ephemeral=True)
+            return
+        message_id = remove_sticky_message(db_path, interaction.guild.id, channel.id)
+        if message_id:
+            try:
+                old_message = await channel.fetch_message(message_id)
+                await old_message.delete()
+            except discord.NotFound:
+                pass
+            except discord.HTTPException:
+                log.exception("Could not remove sticky message in channel %s", channel.id)
+        await interaction.response.send_message(
+            f"Sticky message removed from {channel.mention}." if message_id
+            else f"No sticky message was configured for {channel.mention}.",
+            ephemeral=True,
+        )
+
+    @community.command(name="auto-thread", description="Enable or disable a discussion thread for each message.")
+    @app_commands.default_permissions(manage_guild=True)
+    async def community_auto_thread(
+        interaction: discord.Interaction,
+        channel: discord.TextChannel,
+        enabled: bool,
+    ) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this command inside the server.", ephemeral=True)
+            return
+        with connect_db(db_path) as conn:
+            conn.execute(
+                "INSERT INTO community_auto_threads(guild_id,channel_id,enabled) VALUES(?,?,?) "
+                "ON CONFLICT(guild_id,channel_id) DO UPDATE SET enabled=excluded.enabled",
+                (interaction.guild.id, channel.id, int(enabled)),
+            )
+        await interaction.response.send_message(
+            f"Automatic threads are {'enabled' if enabled else 'disabled'} for {channel.mention}.",
+            ephemeral=True,
+        )
+
     tree.add_command(community)
 
     async def on_ready() -> None:
@@ -473,6 +837,12 @@ def register_community_features(
         task = getattr(client, "_community_partner_task", None)
         if task is None or task.done():
             setattr(client, "_community_partner_task", asyncio.create_task(partner_rotation_loop()))
+        reminder_task = getattr(client, "_community_reminder_task", None)
+        if reminder_task is None or reminder_task.done():
+            setattr(
+                client, "_community_reminder_task",
+                asyncio.create_task(community_reminder_loop()),
+            )
 
     async def partner_rotation_loop() -> None:
         await client.wait_until_ready()
@@ -513,6 +883,52 @@ def register_community_features(
                 log.exception("Partner rotation cycle failed")
             await asyncio.sleep(3600)
 
+    async def community_reminder_loop() -> None:
+        await client.wait_until_ready()
+        while not client.is_closed():
+            try:
+                today = utc_now().date()
+                for guild in client.guilds:
+                    settings = get_config(db_path, guild.id)
+                    birthday_channel = guild.get_channel(settings.get("birthday_channel_id") or 0)
+                    if isinstance(birthday_channel, discord.TextChannel):
+                        for user_id in birthdays_due(db_path, guild.id, today):
+                            member = guild.get_member(user_id)
+                            if member is None:
+                                continue
+                            try:
+                                await birthday_channel.send(
+                                    f"🎂 Happy birthday, {member.mention}!",
+                                    allowed_mentions=discord.AllowedMentions(users=[member]),
+                                )
+                            except discord.HTTPException:
+                                log.exception("Birthday announcement failed in guild %s", guild.id)
+                            else:
+                                mark_birthday_announced(db_path, guild.id, user_id, today.year)
+
+                for event in due_community_events(db_path):
+                    guild = client.get_guild(int(event["guild_id"]))
+                    channel = guild.get_channel(int(event["channel_id"])) if guild else None
+                    if not isinstance(channel, discord.TextChannel):
+                        continue
+                    starts = datetime.fromisoformat(event["starts_at"])
+                    timestamp = int(starts.timestamp())
+                    try:
+                        await channel.send(
+                            f"⏰ **{event['title']}** starts <t:{timestamp}:R> "
+                            f"(<t:{timestamp}:t>).",
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
+                    except discord.HTTPException:
+                        log.exception("Community event reminder failed for event %s", event["event_id"])
+                    else:
+                        mark_event_reminder_sent(db_path, int(event["event_id"]))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Community reminder cycle failed")
+            await asyncio.sleep(60)
+
     async def on_message(message: discord.Message) -> None:
         if message.guild is None or message.author.bot or not isinstance(message.author, discord.Member):
             return
@@ -520,6 +936,49 @@ def register_community_features(
         if not content:
             return
         settings = get_config(db_path, message.guild.id)
+        with connect_db(db_path) as conn:
+            sticky = conn.execute(
+                "SELECT content,message_id FROM community_sticky "
+                "WHERE guild_id=? AND channel_id=?",
+                (message.guild.id, message.channel.id),
+            ).fetchone()
+            auto_thread = conn.execute(
+                "SELECT enabled FROM community_auto_threads "
+                "WHERE guild_id=? AND channel_id=?",
+                (message.guild.id, message.channel.id),
+            ).fetchone()
+        if sticky:
+            if sticky["message_id"]:
+                try:
+                    previous = await message.channel.fetch_message(int(sticky["message_id"]))
+                    await previous.delete()
+                except discord.NotFound:
+                    pass
+                except discord.HTTPException:
+                    log.exception("Could not refresh sticky message in channel %s", message.channel.id)
+            try:
+                posted = await message.channel.send(
+                    sticky["content"], allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                log.exception("Could not post sticky message in channel %s", message.channel.id)
+            else:
+                with connect_db(db_path) as conn:
+                    conn.execute(
+                        "UPDATE community_sticky SET message_id=? WHERE guild_id=? AND channel_id=?",
+                        (posted.id, message.guild.id, message.channel.id),
+                    )
+        if auto_thread and auto_thread["enabled"] and isinstance(message.channel, discord.TextChannel):
+            try:
+                await message.create_thread(
+                    name=(message.content.strip() or "Discussion")[:100],
+                    auto_archive_duration=1440,
+                    reason="Automatic community discussion thread",
+                )
+            except discord.Forbidden:
+                log.warning("Auto-thread lacks thread permissions in channel %s", message.channel.id)
+            except discord.HTTPException:
+                log.exception("Could not create auto-thread in channel %s", message.channel.id)
         # Flood guard is opt-in. It reacts only to repeated identical messages in a short window.
         if settings.get("automod_enabled") and len(content) >= 3:
             now = utc_now().timestamp()
@@ -622,6 +1081,114 @@ def register_community_features(
         except discord.HTTPException:
             log.exception("Level-up notification failed")
 
+    def starboard_card(message: discord.Message, count: int) -> discord.Embed:
+        card = make_embed(
+            "⭐ Starboard",
+            f"{message.content[:1500] or '*No text content*'}\n\n"
+            f"[Jump to message]({message.jump_url})",
+            purple,
+        )
+        card.set_author(name=str(message.author), icon_url=message.author.display_avatar.url)
+        card.add_field(name="Channel", value=message.channel.mention, inline=True)
+        card.add_field(name="Stars", value=str(count), inline=True)
+        return card
+
+    async def on_reaction_add(
+        reaction: discord.Reaction, user: discord.User | discord.Member,
+    ) -> None:
+        message = reaction.message
+        if (
+            message.guild is None or user.bot
+            or str(reaction.emoji) not in {"⭐", "🌟"} or message.author.bot
+        ):
+            return
+        settings = get_config(db_path, message.guild.id)
+        channel = message.guild.get_channel(settings.get("starboard_channel_id") or 0)
+        threshold = max(1, min(25, int(settings.get("starboard_threshold") or 3)))
+        if not isinstance(channel, discord.TextChannel) or reaction.count < threshold:
+            return
+        if channel.id == message.channel.id:
+            return
+        with connect_db(db_path) as conn:
+            existing = conn.execute(
+                "SELECT starboard_message_id FROM community_starboard WHERE source_message_id=?",
+                (message.id,),
+            ).fetchone()
+        card = starboard_card(message, reaction.count)
+        if existing:
+            try:
+                board_message = await channel.fetch_message(int(existing["starboard_message_id"]))
+                await board_message.edit(embed=card)
+            except discord.NotFound:
+                with connect_db(db_path) as conn:
+                    conn.execute(
+                        "DELETE FROM community_starboard WHERE source_message_id=?",
+                        (message.id,),
+                    )
+            except discord.HTTPException:
+                log.exception("Could not update starboard entry for message %s", message.id)
+            return
+        try:
+            board_message = await channel.send(
+                embed=card, allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            log.exception("Could not post starboard entry for message %s", message.id)
+            return
+        with connect_db(db_path) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO community_starboard"
+                "(source_message_id,guild_id,channel_id,starboard_message_id,star_count) "
+                "VALUES(?,?,?,?,?)",
+                (message.id, message.guild.id, message.channel.id, board_message.id, reaction.count),
+            )
+
+    async def on_reaction_remove(
+        reaction: discord.Reaction, user: discord.User | discord.Member,
+    ) -> None:
+        message = reaction.message
+        if (
+            message.guild is None or user.bot
+            or str(reaction.emoji) not in {"⭐", "🌟"} or message.author.bot
+        ):
+            return
+        settings = get_config(db_path, message.guild.id)
+        channel = message.guild.get_channel(settings.get("starboard_channel_id") or 0)
+        if not isinstance(channel, discord.TextChannel):
+            return
+        with connect_db(db_path) as conn:
+            existing = conn.execute(
+                "SELECT starboard_message_id FROM community_starboard WHERE source_message_id=?",
+                (message.id,),
+            ).fetchone()
+        if not existing:
+            return
+        threshold = max(1, min(25, int(settings.get("starboard_threshold") or 3)))
+        try:
+            board_message = await channel.fetch_message(int(existing["starboard_message_id"]))
+            if reaction.count < threshold:
+                await board_message.delete()
+                with connect_db(db_path) as conn:
+                    conn.execute(
+                        "DELETE FROM community_starboard WHERE source_message_id=?",
+                        (message.id,),
+                    )
+            else:
+                await board_message.edit(embed=starboard_card(message, reaction.count))
+                with connect_db(db_path) as conn:
+                    conn.execute(
+                        "UPDATE community_starboard SET star_count=? WHERE source_message_id=?",
+                        (reaction.count, message.id),
+                    )
+        except discord.NotFound:
+            with connect_db(db_path) as conn:
+                conn.execute(
+                    "DELETE FROM community_starboard WHERE source_message_id=?",
+                    (message.id,),
+                )
+        except discord.HTTPException:
+            log.exception("Could not update starboard entry for message %s", message.id)
+
     async def on_member_join(member: discord.Member) -> None:
         if member.bot:
             return
@@ -722,6 +1289,8 @@ def register_community_features(
     setattr(client, "_community_on_message", on_message)
     setattr(client, "_community_on_member_join", on_member_join)
     setattr(client, "_community_on_voice_state_update", on_voice_state_update)
+    setattr(client, "_community_on_reaction_add", on_reaction_add)
+    setattr(client, "_community_on_reaction_remove", on_reaction_remove)
 
     # Leveling commands
     levels = app_commands.Group(name="levels", description="XP, levels, leaderboards and level rewards.")
@@ -1326,6 +1895,274 @@ def register_community_features(
 
     tree.add_command(directory)
 
+    birthdays = app_commands.Group(name="birthdays", description="Opt-in birthday announcements.")
+
+    @birthdays.command(name="setup", description="Choose where opted-in birthdays are announced.")
+    @app_commands.default_permissions(manage_guild=True)
+    async def birthdays_setup(
+        interaction: discord.Interaction, channel: discord.TextChannel,
+    ) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this command inside the server.", ephemeral=True)
+            return
+        set_config(db_path, interaction.guild.id, birthday_channel_id=channel.id)
+        await interaction.response.send_message(
+            f"Opted-in birthdays will be announced in {channel.mention}.",
+            ephemeral=True,
+        )
+
+    @birthdays.command(name="set", description="Opt in with your month and day (MM-DD).")
+    async def birthdays_set(interaction: discord.Interaction, month_day: str) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this command inside the server.", ephemeral=True)
+            return
+        try:
+            month_text, day_text = month_day.split("-", maxsplit=1)
+            month, day = int(month_text), int(day_text)
+            date(2000, month, day)
+        except (ValueError, TypeError):
+            await interaction.response.send_message(
+                "Enter a valid month and day in MM-DD format, such as 04-23.",
+                ephemeral=True,
+            )
+            return
+        set_birthday(db_path, interaction.guild.id, interaction.user.id, month, day)
+        await interaction.response.send_message(
+            f"Birthday saved as **{month:02d}-{day:02d}**. Use `/birthdays clear` to opt out.",
+            ephemeral=True,
+        )
+
+    @birthdays.command(name="clear", description="Remove your saved birthday and opt out.")
+    async def birthdays_clear(interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this command inside the server.", ephemeral=True)
+            return
+        removed = clear_birthday(db_path, interaction.guild.id, interaction.user.id)
+        await interaction.response.send_message(
+            "Your birthday was removed." if removed else "You don't have a saved birthday.",
+            ephemeral=True,
+        )
+
+    tree.add_command(birthdays)
+
+    events = app_commands.Group(name="events", description="Create community events with reminders.")
+
+    @events.command(name="add", description="Schedule a community event and a 10-minute reminder.")
+    @app_commands.default_permissions(manage_guild=True)
+    async def events_add(
+        interaction: discord.Interaction,
+        title: app_commands.Range[str, 1, 100],
+        starts_at: app_commands.Range[str, 1, 40],
+        channel: discord.TextChannel,
+    ) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this command inside the server.", ephemeral=True)
+            return
+        try:
+            parsed = datetime.fromisoformat(str(starts_at).strip().replace("Z", "+00:00"))
+            event_id = add_community_event(
+                db_path, interaction.guild.id, interaction.user.id, channel.id,
+                str(title), parsed,
+            )
+        except ValueError as exc:
+            await interaction.response.send_message(
+                f"Event not saved: {exc} Use an ISO-8601 time with a timezone, "
+                "for example `2026-12-20T18:30:00-05:00`.",
+                ephemeral=True,
+            )
+            return
+        timestamp = int(parsed.timestamp())
+        await interaction.response.send_message(
+            f"Event **#{event_id} {title}** is scheduled for <t:{timestamp}:F> in {channel.mention}. "
+            "A reminder will post 10 minutes before it starts.",
+            ephemeral=True,
+        )
+
+    @events.command(name="list", description="List upcoming community events.")
+    async def events_list(interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this command inside the server.", ephemeral=True)
+            return
+        rows = list_community_events(db_path, interaction.guild.id)
+        lines = []
+        for row in rows:
+            timestamp = int(datetime.fromisoformat(row["starts_at"]).timestamp())
+            channel = interaction.guild.get_channel(int(row["channel_id"]))
+            where = channel.mention if isinstance(channel, discord.TextChannel) else "channel unavailable"
+            lines.append(f"**#{row['event_id']} {row['title']}** · <t:{timestamp}:F> · {where}")
+        await interaction.response.send_message(
+            embed=make_embed("Community events", "\n".join(lines) or "No events scheduled.", purple),
+            ephemeral=True,
+        )
+
+    @events.command(name="remove", description="Cancel a scheduled community event.")
+    @app_commands.default_permissions(manage_guild=True)
+    async def events_remove(
+        interaction: discord.Interaction, event_id: app_commands.Range[int, 1, 2_147_483_647],
+    ) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this command inside the server.", ephemeral=True)
+            return
+        removed = remove_community_event(db_path, interaction.guild.id, int(event_id))
+        await interaction.response.send_message(
+            f"Event #{event_id} was cancelled." if removed else f"Event #{event_id} was not found.",
+            ephemeral=True,
+        )
+
+    tree.add_command(events)
+
+    economy = app_commands.Group(name="economy", description="A small, server-only virtual coin economy.")
+
+    @economy.command(name="balance", description="Check your virtual coin balance.")
+    async def economy_balance_command(
+        interaction: discord.Interaction, member: discord.Member | None = None,
+    ) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this command inside the server.", ephemeral=True)
+            return
+        target = member or interaction.user
+        balance = economy_balance(db_path, interaction.guild.id, target.id)
+        await interaction.response.send_message(
+            embed=make_embed("Coin balance", f"{target.mention} has **{balance:,}** coins.", purple),
+            ephemeral=True,
+        )
+
+    @economy.command(name="daily", description="Claim 100 virtual coins once per UTC day.")
+    async def economy_daily_command(interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this command inside the server.", ephemeral=True)
+            return
+        result = claim_economy_daily(db_path, interaction.guild.id, interaction.user.id)
+        if not result["claimed"]:
+            await interaction.response.send_message(
+                f"You already claimed today. Balance: **{result['coins']:,}** coins.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_message(
+            f"You claimed **100** coins. Balance: **{result['coins']:,}**.",
+            ephemeral=True,
+        )
+
+    @economy.command(name="coinflip", description="Wager virtual coins on a coin flip.")
+    @app_commands.choices(choice=[
+        app_commands.Choice(name="Heads", value="heads"),
+        app_commands.Choice(name="Tails", value="tails"),
+    ])
+    async def economy_coinflip_command(
+        interaction: discord.Interaction,
+        wager: app_commands.Range[int, 1, 10_000],
+        choice: app_commands.Choice[str],
+    ) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this command inside the server.", ephemeral=True)
+            return
+        choice_value = choice.value
+        outcome = random.choice(("heads", "tails"))
+        try:
+            result = play_coinflip(
+                db_path, interaction.guild.id, interaction.user.id, int(wager),
+                choice_value, outcome == choice_value,
+            )
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        message = f"The coin landed **{outcome}**. "
+        message += "You won!" if result["won"] else "You lost."
+        await interaction.response.send_message(
+            f"{message} Balance: **{result['coins']:,}** coins.",
+            ephemeral=True,
+        )
+
+    tree.add_command(economy)
+
+    templates = app_commands.Group(name="templates", description="Save and post community message templates.")
+
+    @templates.command(name="save", description="Create or update an embed, welcome, or rules template.")
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.choices(kind=[
+        app_commands.Choice(name="Embed", value="embed"),
+        app_commands.Choice(name="Welcome message", value="welcome"),
+        app_commands.Choice(name="Rules", value="rules"),
+    ])
+    async def templates_save(
+        interaction: discord.Interaction,
+        kind: app_commands.Choice[str],
+        name: app_commands.Range[str, 1, 50],
+        title: app_commands.Range[str, 1, 256],
+        body: app_commands.Range[str, 1, 1800],
+    ) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this command inside the server.", ephemeral=True)
+            return
+        save_community_template(
+            db_path, interaction.guild.id, kind.value, str(name), str(title), str(body),
+        )
+        await interaction.response.send_message(
+            f"Template **{name}** ({kind.name.lower()}) saved.",
+            ephemeral=True,
+        )
+
+    @templates.command(name="list", description="List saved community templates.")
+    async def templates_list(interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this command inside the server.", ephemeral=True)
+            return
+        rows = list_community_templates(db_path, interaction.guild.id)
+        lines = [f"**{row['name']}** · {row['kind']} · {row['title']}" for row in rows]
+        await interaction.response.send_message(
+            embed=make_embed("Community templates", "\n".join(lines) or "No templates saved.", purple),
+            ephemeral=True,
+        )
+
+    @templates.command(name="post", description="Post a saved template in this text channel.")
+    @app_commands.default_permissions(manage_guild=True)
+    async def templates_post(interaction: discord.Interaction, name: str) -> None:
+        if interaction.guild is None or not isinstance(interaction.channel, discord.TextChannel):
+            await interaction.response.send_message(
+                "Use this command in a server text channel.", ephemeral=True,
+            )
+            return
+        template = get_community_template(db_path, interaction.guild.id, name)
+        if template is None:
+            await interaction.response.send_message(
+                f"Template **{name}** was not found. Use `/templates list` to see saved templates.",
+                ephemeral=True,
+            )
+            return
+        body = str(template["body"]).replace("{server}", interaction.guild.name)
+        body = body.replace("{mention}", interaction.user.mention)
+        try:
+            if template["kind"] == "welcome":
+                await interaction.channel.send(
+                    body, allowed_mentions=discord.AllowedMentions.none(),
+                )
+            else:
+                card = make_embed(str(template["title"]), body, purple)
+                card.set_footer(text=f"{brand} · {template['kind'].title()} template")
+                await interaction.channel.send(
+                    embed=card, allowed_mentions=discord.AllowedMentions.none(),
+                )
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                "I need permission to send messages and embeds in this channel.",
+                ephemeral=True,
+            )
+            return
+        except discord.HTTPException:
+            log.exception("Could not post community template in channel %s", interaction.channel.id)
+            await interaction.response.send_message(
+                "Discord couldn't post the template. Check the channel and try again.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_message(
+            f"Template **{template['name']}** posted in {interaction.channel.mention}.",
+            ephemeral=True,
+        )
+
+    tree.add_command(templates)
+
     @tree.command(name="community-status", description="Show which Market Central replacement features are configured.")
     async def community_status(interaction: discord.Interaction) -> None:
         if interaction.guild is None:
@@ -1341,6 +2178,23 @@ def register_community_features(
                 "SELECT COUNT(*) AS n FROM community_allowed_roles WHERE guild_id=?",
                 (interaction.guild.id,),
             ).fetchone()["n"]
+            sticky_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM community_sticky WHERE guild_id=?",
+                (interaction.guild.id,),
+            ).fetchone()["n"]
+            thread_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM community_auto_threads "
+                "WHERE guild_id=? AND enabled=1",
+                (interaction.guild.id,),
+            ).fetchone()["n"]
+            event_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM community_events WHERE guild_id=?",
+                (interaction.guild.id,),
+            ).fetchone()["n"]
+            template_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM community_templates WHERE guild_id=?",
+                (interaction.guild.id,),
+            ).fetchone()["n"]
         checks = [
             ("Welcome", "uses existing /welcome settings; Server Members Intent required for real joins"),
             ("Tickets", "uses existing /tickets setup and transcript system"),
@@ -1352,6 +2206,13 @@ def register_community_features(
             ("Self-assign roles", f"{role_count} safe role(s) approved"),
             ("Partner rotation", f"{partner_count} partner(s), " + ("channel configured" if settings.get("partner_channel_id") else "no channel")),
             ("Server directory", "configured" if settings.get("directory_channel_id") and settings.get("directory_invite") else "not configured"),
+            ("Starboard", "configured" if settings.get("starboard_channel_id") else "not configured"),
+            ("Sticky messages", f"{sticky_count} channel(s) configured"),
+            ("Auto-threads", f"{thread_count} channel(s) enabled"),
+            ("Birthdays", "configured" if settings.get("birthday_channel_id") else "not configured"),
+            ("Event reminders", f"{event_count} event(s) scheduled"),
+            ("Economy", "virtual coins available"),
+            ("Templates", f"{template_count} saved"),
         ]
         lines = [f"**{name}:** {state}" for name, state in checks]
         await interaction.response.send_message(
@@ -1361,12 +2222,13 @@ def register_community_features(
 
 
 async def stop_community_features(client: discord.Client) -> None:
-    """Stop the scheduled partner rotation cleanly during bot shutdown."""
-    task = getattr(client, "_community_partner_task", None)
-    if task is None or task.done():
-        return
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
+    """Stop scheduled community tasks cleanly during bot shutdown."""
+    for attribute in ("_community_partner_task", "_community_reminder_task"):
+        task = getattr(client, attribute, None)
+        if task is None or task.done():
+            continue
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass

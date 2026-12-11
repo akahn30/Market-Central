@@ -1079,6 +1079,22 @@ async def on_message_edit(before: discord.Message, after: discord.Message) -> No
 
 
 @client.event
+async def on_reaction_add(reaction: discord.Reaction, user: discord.User | discord.Member) -> None:
+    community_handler = getattr(client, "_community_on_reaction_add", None)
+    if community_handler is not None:
+        await community_handler(reaction, user)
+
+
+@client.event
+async def on_reaction_remove(
+    reaction: discord.Reaction, user: discord.User | discord.Member,
+) -> None:
+    community_handler = getattr(client, "_community_on_reaction_remove", None)
+    if community_handler is not None:
+        await community_handler(reaction, user)
+
+
+@client.event
 async def on_message_delete(message: discord.Message) -> None:
     if message.guild is None or message.author.bot:
         return
