@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ from discord import app_commands
 from community_features import (
     add_warning,
     clear_warnings,
+    get_config,
     init_community_db,
     level_for_xp,
     list_warnings,
@@ -53,6 +55,23 @@ class CommunityFeatureTests(unittest.TestCase):
         init_community_db(self.db_path)
         init_community_db(self.db_path)
 
+    def test_database_initialization_migrates_onboarding_settings(self) -> None:
+        legacy_path = Path(self.temp_dir.name) / "legacy.sqlite3"
+        conn = sqlite3.connect(legacy_path)
+        try:
+            conn.execute("CREATE TABLE community_config(guild_id INTEGER PRIMARY KEY)")
+            conn.execute("INSERT INTO community_config(guild_id) VALUES(123)")
+        finally:
+            conn.close()
+
+        init_community_db(legacy_path)
+
+        settings = get_config(legacy_path, 123)
+        self.assertIn("onboarding_role_id", settings)
+        self.assertIn("intro_channel_id", settings)
+        self.assertIsNone(settings["onboarding_role_id"])
+        self.assertIsNone(settings["intro_channel_id"])
+
     def test_feature_commands_serialize(self) -> None:
         client = discord.Client(intents=discord.Intents.none())
         tree = app_commands.CommandTree(client)
@@ -71,7 +90,7 @@ class CommunityFeatureTests(unittest.TestCase):
         names = {command.name for command in tree.get_commands()}
         self.assertTrue({
             "levels", "moderation", "referrals", "voice", "roles",
-            "partners", "directory", "community-status",
+            "partners", "directory", "community", "community-status",
         }.issubset(names))
         for command in tree.get_commands():
             command.to_dict(tree)
