@@ -48,6 +48,7 @@
       <nav aria-label="Main navigation">
         <a class="nav-link active" href="#overview" aria-current="page"><span class="nav-icon">•</span> Overview</a>
         <a class="nav-link" href="#live-chat"><span class="nav-icon">≡</span> Live chat</a>
+        <a class="nav-link" href="#archive"><span class="nav-icon">⌕</span> Message archive</a>
         <a class="nav-link" href="#community-hub"><span class="nav-icon">✦</span> Community hub</a>
         <a class="nav-link" href="#engagement"><span class="nav-icon">★</span> XP &amp; roles</a>
         <a class="nav-link" href="#tickets"><span class="nav-icon">T</span> Tickets</a>
@@ -55,7 +56,9 @@
         <a class="nav-link" href="#controls"><span class="nav-icon">+</span> Bot controls</a>
       </nav>
       <div class="sidebar-bottom">
-        <div class="privacy-note"><span class="privacy-icon">◆</span><span>Chat activity stays in memory and clears when the bot stops.</span></div>
+        <div class="privacy-note"><span class="privacy-icon">◆</span><span>Live chat clears on restart; archive data stays for 30 days.</span></div>
+        <button id="wizard-open" class="logout-button" type="button">Setup guide</button>
+        <button id="help-open" class="logout-button" type="button">Help &amp; shortcuts</button>
         <button id="logout" class="logout-button" type="button">Sign out <span aria-hidden="true">↗</span></button>
       </div>
     </aside>
@@ -116,7 +119,7 @@
             <div id="message-feed" class="message-feed" aria-live="polite">
               <div class="empty-state"><span class="empty-mark">◌</span><p>Waiting for the next message</p></div>
             </div>
-            <p class="feed-footnote">Messages are temporary and are not saved to the database.</p>
+            <p class="feed-footnote">Live chat is temporary. Search the separate 30-day archive below.</p>
           </section>
 
           <section id="controls" class="panel control-panel" aria-labelledby="control-title">
@@ -140,6 +143,37 @@
             </form>
           </section>
         </div>
+
+        <section id="archive" class="panel archive-panel" aria-labelledby="archive-title">
+          <div class="tickets-heading">
+            <div>
+              <h2 id="archive-title">Message &amp; file archive</h2>
+              <p>Search recent messages, attachment names, and links from channels the bot can access.</p>
+            </div>
+            <span id="archive-count" class="ticket-total">30-day retention</span>
+          </div>
+          <p class="archive-privacy">Archive contents are stored in the bot database for 30 days (up to 10,000 messages). Message text requires Message Content Intent. Attachments are linked, not copied. Only search content you are authorized to view.</p>
+          <form id="archive-search-form" class="archive-search">
+            <label for="archive-query">Search messages or files
+              <input id="archive-query" type="search" maxlength="100" placeholder="Search text, author, channel, or filename">
+            </label>
+            <button class="button button-primary" type="submit">Search archive</button>
+          </form>
+          <div class="archive-tools">
+            <label class="inline-check"><input id="archive-select-all" type="checkbox"> Select visible</label>
+            <button id="archive-summary" class="ticket-action" type="button" disabled>Summarize selected</button>
+            <label class="inline-check"><input id="auto-translate" type="checkbox"> Auto-translate results</label>
+            <label for="translate-language">Language
+              <input id="translate-language" maxlength="60" value="English" aria-label="Translation language">
+            </label>
+          </div>
+          <p id="archive-ai-note" class="archive-privacy">AI and translation are unavailable until a secure provider is configured. If enabled, selected text is sent to that provider only when you request AI or enable auto-translation.</p>
+          <p id="archive-summary-result" class="archive-summary-result" role="status" hidden></p>
+          <div id="archive-results" class="archive-results" aria-live="polite">
+            <div class="ticket-empty">Search to find archived messages and files.</div>
+          </div>
+          <p id="archive-status" class="ticket-status-message" role="status"></p>
+        </section>
 
         <section id="community-hub" class="panel community-panel" aria-labelledby="community-title">
           <div class="community-heading">
@@ -196,6 +230,7 @@
                 <label for="community-announcement-message">Announcement</label>
                 <textarea id="community-announcement-message" class="community-input" maxlength="3500" rows="5"
                           placeholder="Share the update, event, or important information."></textarea>
+                <button id="community-ai-draft" class="ticket-action ai-draft-button" type="button">Draft with AI</button>
                 <p class="field-hint">Posts as a branded embed. Mentions are disabled.</p>
               </div>
             </div>
@@ -376,6 +411,12 @@
               <select id="ticket-category-filter"><option value="">All categories</option></select>
             </label>
           </div>
+          <div class="bulk-ticket-tools">
+            <label class="inline-check"><input id="tickets-select-all" type="checkbox"> Select visible open tickets</label>
+            <button id="tickets-bulk-claim" class="ticket-action" type="button" disabled>Claim selected</button>
+            <button id="tickets-bulk-release" class="ticket-action" type="button" disabled>Release selected</button>
+            <span>Up to 25 tickets; closing remains a separate action.</span>
+          </div>
           <div id="ticket-list" class="ticket-list" aria-live="polite">
             <div class="ticket-empty">Tickets will appear here when the bot is connected.</div>
           </div>
@@ -478,6 +519,35 @@
       </div>
     </main>
   </div>
-  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite">
+    <span id="toast-message"></span>
+    <button id="toast-undo" type="button" hidden>Undo</button>
+  </div>
+  <dialog id="setup-dialog" class="help-dialog" aria-labelledby="setup-title">
+    <form method="dialog" class="dialog-close-row"><button class="ticket-action" aria-label="Close setup guide">Close</button></form>
+    <h2 id="setup-title">Get your server ready</h2>
+    <p>Follow the steps that match the tools you plan to use. You can come back here any time.</p>
+    <ol class="guide-steps">
+      <li><strong>Connect Discord</strong><span>Invite Market Central with only the permissions your enabled features need.</span></li>
+      <li><strong>Create support channels</strong><span>Run <code>/setup</code> in your server, then use <code>/tickets setup</code> to refresh the ticket panel.</span></li>
+      <li><strong>Choose what to enable</strong><span>Set a private panel password, then configure ticket, logging, and marketplace tools as needed.</span></li>
+      <li><strong>Protect member data</strong><span>Message archiving needs Message Content Intent. Review retention and permissions before enabling it.</span></li>
+    </ol>
+    <a class="ticket-action" href="#controls">Open bot controls</a>
+    <button id="setup-complete" class="button button-primary" type="button">Done</button>
+  </dialog>
+  <dialog id="help-dialog" class="help-dialog" aria-labelledby="help-title">
+    <form method="dialog" class="dialog-close-row"><button class="ticket-action" aria-label="Close help">Close</button></form>
+    <h2 id="help-title">Help &amp; keyboard shortcuts</h2>
+    <p>Shortcuts work outside text fields so they never interrupt typing.</p>
+    <dl class="shortcut-list">
+      <div><dt>/</dt><dd>Focus archive search</dd></div>
+      <div><dt>?</dt><dd>Open this help</dd></div>
+      <div><dt>g, then h</dt><dd>Go to overview</dd></div>
+      <div><dt>Escape</dt><dd>Close an open dialog</dd></div>
+    </dl>
+    <h3>Where to get help</h3>
+    <p>Use the <a href="https://discord.com/developers/docs" target="_blank" rel="noreferrer">Discord developer documentation</a> for bot permissions and intents. Check the project setup guide for deployment and data-retention details.</p>
+  </dialog>
 </body>
 </html>

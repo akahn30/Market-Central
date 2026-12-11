@@ -54,6 +54,14 @@ from ticket_service import (
     list_ticket_categories,
     list_tickets,
 )
+from usability_service import (
+    AIProviderError,
+    ai_provider_available,
+    archive_message,
+    generate_ai_text,
+    init_usability_schema,
+    search_archive,
+)
 
 log = logging.getLogger("market_central.panel")
 SESSION_COOKIE = "market_central_session"
@@ -107,9 +115,12 @@ class WebPanel:
         self.port = port
         self.message_content_enabled = message_content_enabled
         init_management_schema(self.db_path)
+        init_usability_schema(self.db_path)
         self._sessions: dict[str, _Session] = {}
         self._failed_logins: dict[str, deque[float]] = {}
         self._messages: deque[dict[str, Any]] = deque(maxlen=MAX_MESSAGES)
+        self._undo_actions: dict[str, dict[str, Any]] = {}
+        self._ai_requests: dict[str, deque[float]] = {}
         self._lock = threading.RLock()
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -288,6 +299,29 @@ class WebPanel:
                             message for message in messages if message["guild_id"] == guild_id
                         ]
                     self._json(200, {"messages": messages[-100:]})
+                elif path == "/api/archive":
+                    if self._authorized() is None:
+                        return
+                    query = parse_qs(urlsplit(self.path).query)
+                    guild_id = query.get("guild_id", [""])[0]
+                    search = query.get("q", [""])[0]
+                    if not guild_id.isdecimal():
+                        self._json(400, {"error": "Choose a valid server."})
+                        return
+                    if panel.client.get_guild(int(guild_id)) is None:
+                        self._json(404, {"error": "That server is not available to the bot."})
+                        return
+                    try:
+                        messages = search_archive(panel.db_path, int(guild_id), search)
+                    except sqlite3.Error:
+                        log.exception("Could not search the message archive")
+                        self._json(500, {"error": "The archive could not be searched."})
+                    else:
+                        self._json(200, {
+                            "messages": messages,
+                            "query": search[:100],
+                            "ai_available": ai_provider_available(),
+                        })
                 elif path == "/api/tickets":
                     if self._authorized() is None:
                         return
@@ -474,6 +508,68 @@ class WebPanel:
                         "Set-Cookie": (f"{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; "
                                        f"Max-Age=0{secure}")
                     })
+                elif path == "/api/undo":
+                    session = self._require_write_auth()
+                    if session is None:
+                        return
+                    undo_id = body.get("undo_id")
+                    guild_id = body.get("guild_id")
+                    if not isinstance(undo_id, str) or not isinstance(guild_id, str) \
+                            or not guild_id.isdecimal():
+                        self._json(400, {"error": "That undo action is not available."})
+                        return
+                    try:
+                        future = asyncio.run_coroutine_threadsafe(
+                            panel._undo_action(undo_id, int(guild_id)), panel.client.loop,
+                        )
+                        future.result(timeout=15)
+                    except (ValueError, TimeoutError) as exc:
+                        self._json(400, {"error": str(exc) or "The action could not be undone."})
+                    except discord.HTTPException:
+                        self._json(502, {"error": "Discord could not undo that action."})
+                    else:
+                        self._json(200, {"undone": True})
+                elif path in {"/api/ai/summary", "/api/ai/draft", "/api/ai/translate"}:
+                    session = self._require_write_auth()
+                    if session is None:
+                        return
+                    if not panel._allow_ai_request(self.client_address[0]):
+                        self._json(429, {"error": "Too many AI requests. Try again in a minute."})
+                        return
+                    content = body.get("content")
+                    if not isinstance(content, str) or not content.strip() \
+                            or len(content) > 8000:
+                        self._json(400, {"error": "Enter up to 8,000 characters to continue."})
+                        return
+                    if path == "/api/ai/summary":
+                        prompt = (
+                            "Summarize these selected community messages into concise "
+                            f"key points:\n\n{content}"
+                        )
+                        response_key = "summary"
+                    elif path == "/api/ai/draft":
+                        prompt = (
+                            "Write a clear, friendly Discord announcement using this title and "
+                            f"brief. Return only the announcement body:\n\n{content}"
+                        )
+                        response_key = "draft"
+                    else:
+                        language = body.get("target_language")
+                        if not isinstance(language, str) or not 1 <= len(language.strip()) <= 60:
+                            self._json(400, {"error": "Choose a target language."})
+                            return
+                        prompt = (
+                            f"Translate the following message into {language.strip()}. "
+                            f"Preserve its meaning and tone:\n\n{content}"
+                        )
+                        response_key = "translation"
+                    try:
+                        generated = generate_ai_text(prompt)
+                    except AIProviderError as exc:
+                        status = 503 if "unavailable" in str(exc).lower() else 502
+                        self._json(status, {"error": str(exc)})
+                    else:
+                        self._json(200, {response_key: generated})
                 elif path == "/api/send":
                     session = self._require_write_auth()
                     if session is None:
@@ -492,13 +588,14 @@ class WebPanel:
                         panel._send_message(int(guild_id), int(channel_id), content.strip()),
                         panel.client.loop)
                     try:
-                        future.result(timeout=15)
+                        sent = future.result(timeout=15)
                     except (TimeoutError, discord.HTTPException):
                         self._json(502, {"error": "Discord could not send that message."})
                     except ValueError as exc:
                         self._json(400, {"error": str(exc)})
                     else:
-                        self._json(200, {"sent": True})
+                        undo_id = panel._register_message_undo(sent, int(guild_id))
+                        self._json(200, {"sent": True, "undo_id": undo_id})
                 elif path == "/api/announce":
                     session = self._require_write_auth()
                     if session is None:
@@ -529,13 +626,14 @@ class WebPanel:
                         ),
                         panel.client.loop)
                     try:
-                        future.result(timeout=15)
+                        sent = future.result(timeout=15)
                     except (TimeoutError, discord.HTTPException):
                         self._json(502, {"error": "Discord could not post that announcement."})
                     except ValueError as exc:
                         self._json(400, {"error": str(exc)})
                     else:
-                        self._json(200, {"sent": True})
+                        undo_id = panel._register_message_undo(sent, int(guild_id))
+                        self._json(200, {"sent": True, "undo_id": undo_id})
                 elif path == "/api/tickets/action":
                     session = self._require_write_auth()
                     if session is None:
@@ -552,6 +650,9 @@ class WebPanel:
                     except ValueError as exc:
                         self._json(400, {"error": str(exc)})
                         return
+                    ticket_before = find_ticket_by_id(
+                        panel.db_path, int(guild_id), int(ticket_id),
+                    )
                     future = asyncio.run_coroutine_threadsafe(
                         panel._manage_ticket(
                             int(guild_id), int(ticket_id), str(action), payload,
@@ -568,7 +669,64 @@ class WebPanel:
                         log.exception("Could not persist ticket action")
                         self._json(500, {"error": "The ticket update could not be saved."})
                     else:
-                        self._json(200, {"updated": True})
+                        result = {"updated": True}
+                        if action == "claim" and ticket_before and not (
+                            ticket_before.get("claimed_by") or ticket_before.get("claimed_by_name")
+                        ):
+                            result["undo_id"] = panel._register_ticket_claim_undo(
+                                int(guild_id), int(ticket_id),
+                            )
+                        self._json(200, result)
+                elif path == "/api/tickets/bulk-action":
+                    session = self._require_write_auth()
+                    if session is None:
+                        return
+                    guild_id = body.get("guild_id")
+                    ticket_ids = body.get("ticket_ids")
+                    action = body.get("action")
+                    if (
+                        not isinstance(guild_id, str)
+                        or not guild_id.isdecimal()
+                        or not isinstance(action, str)
+                        or action not in {"claim", "release"}
+                        or not isinstance(ticket_ids, list)
+                        or not 1 <= len(ticket_ids) <= 25
+                        or any(not isinstance(item, str) or not item.isdecimal()
+                               for item in ticket_ids)
+                        or len(set(ticket_ids)) != len(ticket_ids)
+                    ):
+                        self._json(400, {
+                            "error": "Select 1 to 25 unique tickets and choose claim or release.",
+                        })
+                        return
+                    if panel.client.get_guild(int(guild_id)) is None:
+                        self._json(404, {"error": "That server is not available to the bot."})
+                        return
+                    updated: list[str] = []
+                    failed: list[dict[str, str]] = []
+                    for ticket_id in ticket_ids:
+                        try:
+                            awaitable = panel._manage_ticket(
+                                int(guild_id), int(ticket_id), str(action), {},
+                            )
+                            future = asyncio.run_coroutine_threadsafe(
+                                awaitable, panel.client.loop,
+                            )
+                            future.result(timeout=30)
+                            updated.append(ticket_id)
+                        except TimeoutError:
+                            failed.append({"ticket_id": ticket_id, "error": "Timed out."})
+                        except (discord.HTTPException, ValueError) as exc:
+                            failed.append({
+                                "ticket_id": ticket_id,
+                                "error": str(exc) or "Discord could not update this ticket.",
+                            })
+                    result = {"updated": updated, "failed": failed}
+                    if action == "claim" and updated:
+                        result["undo_id"] = panel._register_ticket_claim_undo(
+                            int(guild_id), [int(item) for item in updated],
+                        )
+                    self._json(200, result)
                 elif path == "/api/logging/config":
                     session = self._require_write_auth()
                     if session is None:
@@ -668,6 +826,8 @@ class WebPanel:
             self._messages.clear()
             self._sessions.clear()
             self._failed_logins.clear()
+            self._undo_actions.clear()
+            self._ai_requests.clear()
         if self._server is None:
             return
         self._server.shutdown()
@@ -692,10 +852,93 @@ class WebPanel:
             "author_id": str(message.author.id),
             "content": text[:2000],
             "attachments": len(message.attachments),
+            "attachment_files": [
+                {"filename": str(item.filename)[:200], "url": str(item.url)[:2000]}
+                for item in message.attachments[:10]
+            ],
             "created_at": message.created_at.isoformat(),
         }
+        message_id = getattr(message, "id", None)
+        if message_id is not None:
+            record["message_id"] = str(message_id)
         with self._lock:
             self._messages.append(record)
+        if message_id is not None:
+            try:
+                archive_message(self.db_path, record)
+            except sqlite3.Error:
+                log.exception("Could not save message to the searchable archive")
+
+    def _register_message_undo(self, message: Any, guild_id: int) -> str | None:
+        if message is None or not callable(getattr(message, "delete", None)):
+            return None
+        token = secrets.token_urlsafe(24)
+        with self._lock:
+            now = time.time()
+            self._prune_undo_actions(now)
+            self._undo_actions[token] = {
+                "kind": "message",
+                "guild_id": guild_id,
+                "message": message,
+                "expires_at": now + 300,
+            }
+        return token
+
+    def _register_ticket_claim_undo(self, guild_id: int, ticket_ids: int | list[int]) -> str:
+        token = secrets.token_urlsafe(24)
+        with self._lock:
+            now = time.time()
+            self._prune_undo_actions(now)
+            self._undo_actions[token] = {
+                "kind": "ticket_release",
+                "guild_id": guild_id,
+                "ticket_ids": [ticket_ids] if isinstance(ticket_ids, int) else ticket_ids,
+                "expires_at": now + 300,
+            }
+        return token
+
+    def _prune_undo_actions(self, now: float) -> None:
+        for token, action in list(self._undo_actions.items()):
+            if action["expires_at"] <= now:
+                self._undo_actions.pop(token, None)
+        while len(self._undo_actions) >= 100:
+            self._undo_actions.pop(next(iter(self._undo_actions)))
+
+    def _allow_ai_request(self, address: str) -> bool:
+        now = time.time()
+        with self._lock:
+            for existing_address, history in list(self._ai_requests.items()):
+                while history and history[0] <= now - 60:
+                    history.popleft()
+                if not history:
+                    self._ai_requests.pop(existing_address, None)
+            history = self._ai_requests.setdefault(address, deque())
+            if len(history) >= 10:
+                return False
+            history.append(now)
+            while len(self._ai_requests) > 100:
+                self._ai_requests.pop(next(iter(self._ai_requests)))
+            return True
+
+    async def _undo_action(self, token: str, guild_id: int) -> None:
+        with self._lock:
+            action = self._undo_actions.get(token)
+            if (
+                action is None
+                or action["guild_id"] != guild_id
+                or action["expires_at"] <= time.time()
+            ):
+                self._undo_actions.pop(token, None)
+                raise ValueError("That undo action has expired or is no longer available.")
+        if action["kind"] == "message":
+            await action["message"].delete()
+        elif action["kind"] == "ticket_release":
+            for ticket_id in action["ticket_ids"]:
+                await self._manage_ticket(guild_id, ticket_id, "release", {})
+        else:
+            raise ValueError("That undo action is not supported.")
+        with self._lock:
+            self._undo_actions.pop(token, None)
 
     def _state(self, guild_id: str | None) -> dict[str, Any]:
         guilds = list(self.client.guilds)
@@ -1222,7 +1465,7 @@ class WebPanel:
 
     async def _send_announcement(
         self, guild_id: int, channel_id: int, title: str, message: str,
-    ) -> None:
+    ) -> Any:
         guild = self.client.get_guild(guild_id)
         channel = guild.get_channel(channel_id) if guild else None
         if not isinstance(channel, discord.TextChannel):
@@ -1235,14 +1478,26 @@ class WebPanel:
         )
         if self.client.user:
             embed.set_author(name=str(self.client.user))
-        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        return await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
-    async def _send_message(self, guild_id: int, channel_id: int, content: str) -> None:
+    async def _send_message(self, guild_id: int, channel_id: int, content: str) -> Any:
         guild = self.client.get_guild(guild_id)
         channel = guild.get_channel(channel_id) if guild else None
         if not isinstance(channel, discord.TextChannel):
             raise ValueError("Choose a text channel.")
-        await channel.send(content, allowed_mentions=discord.AllowedMentions.none())
+        embed = discord.Embed(
+            description=content,
+            color=discord.Color.green(),
+            timestamp=discord.utils.utcnow(),
+        )
+        if self.client.user:
+            embed.set_author(name=str(self.client.user))
+        else:
+            embed.set_footer(text="Market Central")
+        return await channel.send(
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
 
 def start_panel(

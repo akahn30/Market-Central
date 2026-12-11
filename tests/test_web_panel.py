@@ -193,6 +193,30 @@ class WebPanelTests(unittest.TestCase):
             discord.AllowedMentions.none().to_dict(),
         )
 
+    def test_panel_message_uses_branded_embed_and_disables_mentions(self) -> None:
+        channel = _FakeTextChannel()
+        guild = SimpleNamespace(
+            get_channel=lambda channel_id: channel if channel_id == 66 else None,
+        )
+        client = SimpleNamespace(
+            get_guild=lambda guild_id: guild if guild_id == 44 else None,
+            user=None,
+        )
+        panel = WebPanel(
+            client, Path(self.temp_dir.name) / "message.sqlite3",
+            "a unique test password with enough length",
+        )
+        with patch("web_panel.discord.TextChannel", _FakeTextChannel):
+            asyncio.run(panel._send_message(44, 66, "@everyone hello"))
+
+        embed = channel.sent["embed"]
+        self.assertEqual(embed.description, "@everyone hello")
+        self.assertEqual(embed.footer.text, "Market Central")
+        self.assertEqual(
+            channel.sent["allowed_mentions"].to_dict(),
+            discord.AllowedMentions.none().to_dict(),
+        )
+
     def test_state_includes_xp_checkins_and_safe_role_names(self) -> None:
         guild = _FakeGuild()
         self.panel.client.guilds = [guild]
@@ -478,6 +502,69 @@ class WebPanelTests(unittest.TestCase):
         self.assertEqual(len(self.panel._messages), 200)
         self.panel.stop()
         self.assertEqual(len(self.panel._messages), 0)
+
+    def test_searchable_archive_is_authenticated_and_returns_attachment_metadata(self) -> None:
+        guild = _FakeGuild()
+        self.panel.client.guilds = [guild]
+        message = SimpleNamespace(
+            id=9001,
+            guild=guild,
+            author=SimpleNamespace(bot=False, id=55, display_name="First member"),
+            channel=SimpleNamespace(id=66, name="help"),
+            content="Release is ready",
+            attachments=[SimpleNamespace(
+                filename="release-notes.pdf",
+                url="https://cdn.discordapp.com/attachments/1/2/release-notes.pdf",
+            )],
+            created_at=datetime.now(UTC),
+        )
+        self.panel.capture_message(message)
+
+        status, _, _ = self._request("/api/archive?guild_id=44")
+        self.assertEqual(status, 401)
+
+        token, _ = self._login()
+        status, result, _ = self._request(
+            "/api/archive?guild_id=44&q=release-notes.pdf",
+            headers={"Cookie": f"market_central_session={token}"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(result["messages"][0]["message_id"], 9001)
+        self.assertEqual(
+            result["messages"][0]["attachments"][0]["filename"], "release-notes.pdf",
+        )
+        self.assertTrue(result["messages"][0]["content"].startswith("Release is ready"))
+
+    def test_bulk_ticket_action_is_authenticated_and_limited_to_reversible_actions(self) -> None:
+        status, _, _ = self._request(
+            "/api/tickets/bulk-action", "POST",
+            {"guild_id": "44", "ticket_ids": ["1"], "action": "claim"},
+            {"Origin": self.origin},
+        )
+        self.assertEqual(status, 401)
+
+        token, csrf = self._login()
+        headers = {
+            "Cookie": f"market_central_session={token}",
+            "Origin": self.origin,
+            "X-CSRF-Token": csrf,
+        }
+        status, _, _ = self._request(
+            "/api/tickets/bulk-action", "POST",
+            {"guild_id": "44", "ticket_ids": ["1"], "action": "close"},
+            headers,
+        )
+        self.assertEqual(status, 400)
+        status, _, _ = self._request(
+            "/api/tickets/bulk-action", "POST",
+            {
+                "guild_id": "44",
+                "ticket_ids": [str(item) for item in range(26)],
+                "action": "claim",
+            },
+            headers,
+        )
+        self.assertEqual(status, 400)
 
     def test_password_must_be_long_enough(self) -> None:
         with self.assertRaises(ValueError):

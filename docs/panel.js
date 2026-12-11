@@ -9,6 +9,9 @@
   const ticketList = document.querySelector("#ticket-list");
   const feed = document.querySelector("#message-feed");
   const toast = document.querySelector("#toast");
+  const toastMessage = document.querySelector("#toast-message");
+  const toastUndo = document.querySelector("#toast-undo");
+  const archiveResults = document.querySelector("#archive-results");
   let csrf = "";
   let selectedGuild = "";
   let auditGuildChannels = [];
@@ -17,6 +20,10 @@
   let communityPostType = "prompt";
   let communityPromptIndex = 0;
   let ticketSearchTimer;
+  let archiveSearchTimer;
+  let archiveItems = [];
+  let aiAvailable = false;
+  let shortcutPrefixTimer;
   const communityPrompts = [
     "What is one small win from this week that you would like to share?",
     "What are you learning or exploring right now?",
@@ -60,10 +67,20 @@
   }
 
   function showToast(message) {
-    toast.textContent = message;
+    toastMessage.textContent = message;
+    toastUndo.hidden = true;
     toast.classList.add("visible");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => toast.classList.remove("visible"), 3200);
+  }
+
+  function showUndoToast(message, undoId) {
+    showToast(message);
+    if (!undoId) return;
+    toastUndo.hidden = false;
+    toastUndo.dataset.undoId = undoId;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove("visible"), 8000);
   }
 
   function setSignedIn(value) {
@@ -612,7 +629,7 @@
     status.textContent = "";
     status.classList.remove("error");
     try {
-      await request("/api/tickets/action", {
+      const result = await request("/api/tickets/action", {
         method: "POST",
         body: JSON.stringify({
           guild_id: selectedGuild,
@@ -626,7 +643,8 @@
           : action === "claim" ? "Ticket claimed."
             : action === "release" ? "Ticket claim released."
               : "Ticket updated.";
-      showToast(status.textContent);
+      if (result.undo_id && action === "claim") showUndoToast(status.textContent, result.undo_id);
+      else showToast(status.textContent);
       await refreshTickets();
       await refreshState();
     } catch (error) {
@@ -644,6 +662,7 @@
       empty.className = "ticket-empty";
       empty.textContent = "No tickets match these filters.";
       ticketList.append(empty);
+      updateTicketBulkControls();
       return;
     }
     const cannedReplies = [
@@ -662,6 +681,14 @@
       const head = document.createElement("div");
       head.className = "ticket-card-head";
       const title = document.createElement("h3");
+      if (open) {
+        const select = document.createElement("input");
+        select.type = "checkbox";
+        select.className = "ticket-select";
+        select.dataset.ticketSelect = ticket.ticket_id;
+        select.setAttribute("aria-label", `Select ticket ${ticket.ticket_id}`);
+        title.append(select);
+      }
       const ticketNumber = document.createElement("span");
       ticketNumber.textContent = `#${ticket.ticket_id}`;
       title.append(ticketNumber, document.createTextNode(ticket.subject));
@@ -766,6 +793,50 @@
       card.append(transcript);
       ticketList.append(card);
     }
+    updateTicketBulkControls();
+  }
+
+  function selectedTicketIds() {
+    return Array.from(ticketList.querySelectorAll("[data-ticket-select]:checked"))
+      .map((checkbox) => checkbox.dataset.ticketSelect);
+  }
+
+  function updateTicketBulkControls() {
+    const count = selectedTicketIds().length;
+    document.querySelector("#tickets-bulk-claim").disabled = !count || count > 25;
+    document.querySelector("#tickets-bulk-release").disabled = !count || count > 25;
+    const selectable = ticketList.querySelectorAll("[data-ticket-select]");
+    const selectAll = document.querySelector("#tickets-select-all");
+    selectAll.checked = selectable.length > 0 && count === selectable.length;
+    selectAll.indeterminate = count > 0 && count < selectable.length;
+  }
+
+  async function runBulkTicketAction(action) {
+    const ticketIds = selectedTicketIds();
+    if (!ticketIds.length || ticketIds.length > 25) return;
+    const verb = action === "claim" ? "claim" : "release";
+    if (!window.confirm(`${verb[0].toUpperCase()}${verb.slice(1)} ${ticketIds.length} selected tickets?`)) {
+      return;
+    }
+    const status = document.querySelector("#ticket-status-message");
+    status.textContent = "";
+    status.classList.remove("error");
+    try {
+      const result = await request("/api/tickets/bulk-action", {
+        method: "POST",
+        body: JSON.stringify({ guild_id: selectedGuild, ticket_ids: ticketIds, action }),
+      });
+      status.textContent = `${result.updated.length} ticket${result.updated.length === 1 ? "" : "s"} ${action === "claim" ? "claimed" : "released"}${result.failed.length ? `; ${result.failed.length} could not be updated.` : "."}`;
+      if (result.undo_id && action === "claim") {
+        showUndoToast(status.textContent, result.undo_id);
+      } else {
+        showToast(status.textContent);
+      }
+      await refreshTickets();
+    } catch (error) {
+      status.textContent = error.message;
+      status.classList.add("error");
+    }
   }
 
   async function refreshTickets() {
@@ -783,6 +854,165 @@
       categorySelect.replaceChildren(new Option("All categories", ""));
       for (const category of result.categories) {
         categorySelect.append(new Option(category, category));
+      }
+
+      function selectedArchiveItems() {
+        const selected = new Set(
+          Array.from(archiveResults.querySelectorAll("[data-archive-select]:checked"))
+            .map((checkbox) => checkbox.dataset.archiveSelect),
+        );
+        return archiveItems.filter((item) => selected.has(String(item.message_id)));
+      }
+
+      function renderArchive(items) {
+        archiveItems = items;
+        archiveResults.replaceChildren();
+        document.querySelector("#archive-count").textContent =
+          `${items.length} result${items.length === 1 ? "" : "s"} · 30-day archive`;
+        if (!items.length) {
+          const empty = document.createElement("div");
+          empty.className = "ticket-empty";
+          empty.textContent = "No archived messages or files match this search.";
+          archiveResults.append(empty);
+          updateArchiveControls();
+          return;
+        }
+        for (const item of items) {
+          const row = document.createElement("article");
+          row.className = "archive-item";
+          row.dataset.archiveId = item.message_id;
+          const meta = document.createElement("div");
+          meta.className = "archive-item-head";
+          const checkbox = document.createElement("input");
+          checkbox.type = "checkbox";
+          checkbox.dataset.archiveSelect = item.message_id;
+          checkbox.setAttribute("aria-label", `Select message by ${item.author_name}`);
+          const author = document.createElement("strong");
+          author.textContent = item.author_name;
+          const channel = document.createElement("span");
+          channel.textContent = `#${item.channel_name}`;
+          const timestamp = document.createElement("time");
+          timestamp.dateTime = item.created_at;
+          const date = new Date(item.created_at);
+          timestamp.textContent = Number.isNaN(date.getTime())
+            ? item.created_at
+            : date.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+          meta.append(checkbox, author, channel, timestamp);
+          row.append(meta);
+          if (item.content) {
+            const content = document.createElement("p");
+            content.className = "archive-item-content";
+            content.textContent = item.content;
+            row.append(content);
+          }
+          const fileList = document.createElement("div");
+          fileList.className = "archive-files";
+          for (const file of item.attachments || []) {
+            let safeUrl;
+            try {
+              safeUrl = new URL(file.url);
+            } catch {
+              continue;
+            }
+            if (safeUrl.protocol !== "https:" || !["cdn.discordapp.com", "media.discordapp.net"].includes(safeUrl.hostname)) {
+              continue;
+            }
+            const link = document.createElement("a");
+            link.href = safeUrl.href;
+            link.target = "_blank";
+            link.rel = "noreferrer";
+            link.textContent = file.filename || "Open attachment";
+            fileList.append(link);
+          }
+          if (fileList.childElementCount) row.append(fileList);
+          archiveResults.append(row);
+        }
+        updateArchiveControls();
+        if (document.querySelector("#auto-translate").checked && aiAvailable) {
+          translateArchiveItems(items.slice(0, 10));
+        }
+      }
+
+      function updateArchiveControls() {
+        const selectedCount = selectedArchiveItems().length;
+        document.querySelector("#archive-summary").disabled = !aiAvailable || !selectedCount;
+        const checkboxes = archiveResults.querySelectorAll("[data-archive-select]");
+        const selectAll = document.querySelector("#archive-select-all");
+        selectAll.checked = checkboxes.length > 0 && selectedCount === checkboxes.length;
+        selectAll.indeterminate = selectedCount > 0 && selectedCount < checkboxes.length;
+      }
+
+      async function refreshArchive() {
+        if (app.hidden || !selectedGuild) return;
+        const status = document.querySelector("#archive-status");
+        try {
+          const query = new URLSearchParams({
+            guild_id: selectedGuild,
+            q: document.querySelector("#archive-query").value.trim(),
+          });
+          const result = await request(`/api/archive?${query}`);
+          aiAvailable = Boolean(result.ai_available);
+          document.querySelector("#archive-ai-note").textContent = aiAvailable
+            ? "AI uses the configured provider. Selected message text is sent externally only when you request a summary or draft, or enable auto-translation."
+            : "AI summaries, announcement drafts, and translation are unavailable until a secure AI_API_URL, AI_API_KEY, and AI_MODEL are configured.";
+          status.textContent = "";
+          renderArchive(result.messages);
+        } catch (error) {
+          if (error.status === 401) setSignedIn(false);
+          else status.textContent = error.message;
+        }
+      }
+
+      async function translateArchiveItems(items) {
+        const language = document.querySelector("#translate-language").value.trim();
+        if (!items.length || !language) return;
+        const status = document.querySelector("#archive-status");
+        for (const item of items) {
+          if (!item.content) continue;
+          const row = archiveResults.querySelector(`[data-archive-id="${item.message_id}"]`);
+          if (!row || row.querySelector(".archive-translation")) continue;
+          try {
+            const result = await request("/api/ai/translate", {
+              method: "POST",
+              body: JSON.stringify({ content: item.content, target_language: language }),
+            });
+            const translation = document.createElement("p");
+            translation.className = "archive-translation";
+            translation.textContent = result.translation;
+            row.append(translation);
+          } catch (error) {
+            status.textContent = error.message;
+            document.querySelector("#auto-translate").checked = false;
+            break;
+          }
+        }
+      }
+
+      async function summarizeSelectedArchive() {
+        const items = selectedArchiveItems();
+        const content = items.map((item) =>
+          `${item.author_name} in #${item.channel_name}: ${item.content}`,
+        ).join("\n\n").slice(0, 8000);
+        if (!content.trim()) {
+          showToast("Select messages that include text to summarize.");
+          return;
+        }
+        const button = document.querySelector("#archive-summary");
+        const resultNode = document.querySelector("#archive-summary-result");
+        button.disabled = true;
+        resultNode.hidden = false;
+        resultNode.textContent = "Preparing a summary…";
+        try {
+          const result = await request("/api/ai/summary", {
+            method: "POST",
+            body: JSON.stringify({ content }),
+          });
+          resultNode.textContent = result.summary;
+        } catch (error) {
+          resultNode.textContent = error.message;
+        } finally {
+          updateArchiveControls();
+        }
       }
       if (result.categories.includes(selectedCategory)) categorySelect.value = selectedCategory;
       renderTickets(result.tickets);
@@ -875,8 +1105,12 @@
     setSignedIn(true);
     await refreshState();
     await refreshMessages();
+    await refreshArchive();
     await refreshTickets();
     await refreshAudit();
+    if (!localStorage.getItem("mc_setup_complete")) {
+      document.querySelector("#setup-dialog").showModal();
+    }
   }
 
   loginForm.addEventListener("submit", async (event) => {
@@ -901,6 +1135,7 @@
     lastFeedKey = "";
     refreshState();
     refreshMessages();
+    refreshArchive();
     refreshTickets();
     refreshAudit();
     refreshManagement();
@@ -1159,6 +1394,120 @@
   });
   document.querySelector("#ticket-status-filter").addEventListener("change", refreshTickets);
   document.querySelector("#ticket-category-filter").addEventListener("change", refreshTickets);
+  document.querySelector("#archive-search-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    refreshArchive();
+  });
+  document.querySelector("#archive-query").addEventListener("input", () => {
+    clearTimeout(archiveSearchTimer);
+    archiveSearchTimer = setTimeout(refreshArchive, 300);
+  });
+  document.querySelector("#archive-summary").addEventListener("click", summarizeSelectedArchive);
+  document.querySelector("#archive-results").addEventListener("change", updateArchiveControls);
+  document.querySelector("#archive-select-all").addEventListener("change", (event) => {
+    archiveResults.querySelectorAll("[data-archive-select]").forEach((checkbox) => {
+      checkbox.checked = event.target.checked;
+    });
+    updateArchiveControls();
+  });
+  document.querySelector("#auto-translate").addEventListener("change", (event) => {
+    if (!event.target.checked) {
+      archiveResults.querySelectorAll(".archive-translation").forEach((item) => item.remove());
+      return;
+    }
+    if (!aiAvailable) {
+      showToast("Auto-translation is unavailable until an AI provider is configured.");
+      event.target.checked = false;
+      return;
+    }
+    translateArchiveItems(archiveItems.slice(0, 10));
+  });
+  document.querySelector("#translate-language").addEventListener("change", () => {
+    if (document.querySelector("#auto-translate").checked && aiAvailable) {
+      archiveResults.querySelectorAll(".archive-translation").forEach((item) => item.remove());
+      translateArchiveItems(archiveItems.slice(0, 10));
+    }
+  });
+  archiveResults.addEventListener("change", updateArchiveControls);
+  document.querySelector("#tickets-select-all").addEventListener("change", (event) => {
+    ticketList.querySelectorAll("[data-ticket-select]").forEach((checkbox) => {
+      checkbox.checked = event.target.checked;
+    });
+    updateTicketBulkControls();
+  });
+  ticketList.addEventListener("change", updateTicketBulkControls);
+  document.querySelector("#tickets-bulk-claim").addEventListener("click", () => runBulkTicketAction("claim"));
+  document.querySelector("#tickets-bulk-release").addEventListener("click", () => runBulkTicketAction("release"));
+  document.querySelector("#community-ai-draft").addEventListener("click", async () => {
+    if (!aiAvailable) {
+      showToast("AI announcement drafts are unavailable until an AI provider is configured.");
+      return;
+    }
+    const title = document.querySelector("#community-announcement-title").value.trim();
+    const brief = document.querySelector("#community-announcement-message").value.trim();
+    const content = `Title: ${title || "Community update"}\n\nBrief or existing draft: ${brief || "Write a concise community announcement."}`;
+    const button = document.querySelector("#community-ai-draft");
+    button.disabled = true;
+    try {
+      const result = await request("/api/ai/draft", {
+        method: "POST",
+        body: JSON.stringify({ content }),
+      });
+      document.querySelector("#community-announcement-message").value = result.draft;
+      updateCommunityPreview();
+      showToast("AI draft added. Review it before publishing.");
+    } catch (error) {
+      showToast(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  document.querySelector("#toast-undo").addEventListener("click", async () => {
+    const undoId = toastUndo.dataset.undoId;
+    if (!undoId) return;
+    toastUndo.disabled = true;
+    try {
+      await request("/api/undo", {
+        method: "POST",
+        body: JSON.stringify({ guild_id: selectedGuild, undo_id: undoId }),
+      });
+      showToast("Action undone.");
+      await refreshTickets();
+    } catch (error) {
+      showToast(error.message);
+    } finally {
+      toastUndo.disabled = false;
+    }
+  });
+  document.querySelector("#wizard-open").addEventListener("click", () => {
+    document.querySelector("#setup-dialog").showModal();
+  });
+  document.querySelector("#help-open").addEventListener("click", () => {
+    document.querySelector("#help-dialog").showModal();
+  });
+  document.querySelector("#setup-complete").addEventListener("click", () => {
+    localStorage.setItem("mc_setup_complete", "true");
+    document.querySelector("#setup-dialog").close();
+  });
+  document.addEventListener("keydown", (event) => {
+    const target = event.target;
+    const typing = target instanceof HTMLElement
+      && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
+    if (typing || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === "/" && !event.shiftKey) {
+      event.preventDefault();
+      document.querySelector("#archive-query").focus();
+    } else if (event.key === "?") {
+      document.querySelector("#help-dialog").showModal();
+    } else if (shortcutPrefixTimer && event.key.toLowerCase() === "h") {
+      clearTimeout(shortcutPrefixTimer);
+      shortcutPrefixTimer = null;
+      location.hash = "#overview";
+    } else if (event.key.toLowerCase() === "g") {
+      clearTimeout(shortcutPrefixTimer);
+      shortcutPrefixTimer = setTimeout(() => { shortcutPrefixTimer = null; }, 1000);
+    }
+  });
 
   document.querySelectorAll("[data-community-type]").forEach((button) => {
     button.addEventListener("click", () => selectCommunityPostType(button.dataset.communityType));
@@ -1215,7 +1564,7 @@
     status.textContent = "";
     status.classList.remove("error");
     try {
-      await request(announcement ? "/api/announce" : "/api/send", {
+      const result = await request(announcement ? "/api/announce" : "/api/send", {
         method: "POST",
         body: JSON.stringify({
           channel_id: channelId,
@@ -1226,7 +1575,10 @@
         }),
       });
       status.textContent = `${announcement ? "Announcement posted" : "Published"} to #${channelName}.`;
-      showToast(announcement ? "Announcement posted." : "Community post published.");
+      showUndoToast(
+        announcement ? "Announcement posted." : "Community post published.",
+        result.undo_id,
+      );
     } catch (error) {
       status.textContent = error.message;
       status.classList.add("error");
@@ -1246,7 +1598,7 @@
     button.disabled = true;
     status.textContent = "";
     try {
-      await request("/api/send", {
+      const result = await request("/api/send", {
         method: "POST",
         body: JSON.stringify({
           channel_id: channelSelect.value,
@@ -1258,7 +1610,7 @@
       document.querySelector("#char-count").textContent = "0 / 2,000";
       status.textContent = "Message sent.";
       status.classList.remove("error");
-      showToast("Message sent to Discord.");
+      showUndoToast("Message sent to Discord.", result.undo_id);
     } catch (error) {
       status.textContent = error.message;
       status.classList.add("error");
