@@ -30,7 +30,7 @@ Set DISCORD_BOT_TOKEN in .env. Never commit .env.
 3. If it must be reachable over the internet, bind with `PANEL_HOST=0.0.0.0`, use the host's HTTPS reverse proxy/domain, and restrict access at the network layer. The panel rejects requests unless the proxy marks them `X-Forwarded-Proto: https`; ensure the trusted proxy overwrites this header and the listener is not directly reachable. Never expose the panel over plain HTTP.
 4. To view message text, enable `ENABLE_MESSAGE_CONTENT_INTENT=true` and the matching privileged intent in the Discord Developer Portal. This also enables the bot's existing XP and repeated-message features.
 
-The panel shows messages from server channels the bot can access, including private support channels. The latest 200 messages are held only in process memory and disappear when the bot stops; they are not added to SQLite or written to logs. Anyone with the panel password can read them. The panel can post messages to standard text channels as the bot, with mentions disabled. Discord permissions still apply. It does not expose moderation actions, credentials, or remote process/restart controls.
+The panel shows messages from server channels the bot can access, including private support channels. The latest 200 messages are held only in process memory and disappear when the bot stops; they are not added to SQLite or written to logs. Anyone with the panel password can read them. Its Tickets page supports ticket search, ownership, channel/member actions, canned replies, closure, and saved transcript viewing. Ticket transcripts are archived in SQLite before a ticket is closed and are also sent to the configured private log channel when possible. The panel can post messages to standard text channels as the bot, with mentions disabled. Discord permissions still apply. It does not expose moderation actions, credentials, or remote process/restart controls.
 
 ## Railway
 
@@ -64,4 +64,4 @@ The bot leaves this intent off by default. Tickets and marketplace features do n
 
 ## Verify
 
-Test `/ping`, `/about`, `/welcome test`, seller registration, listing create/browse/edit/favorite/report, buyer sale confirmation and review, report review, and ticket creation/closure. Confirm transcripts appear in the private ticket log channel. Confirm private ticket permissions before removing any existing ticket bot.
+Test `/ping`, `/about`, `/welcome test`, seller registration, listing create/browse/edit/favorite/report, buyer sale confirmation and review, report review, and ticket creation/closure. Configure ticket categories, then verify category selection, ticket claiming, member access, replies, channel renaming, saved transcript viewing, and the post-close rating. Confirm transcripts appear in the private ticket log channel and remain available in the dashboard. Confirm private ticket permissions before removing any existing ticket bot.
