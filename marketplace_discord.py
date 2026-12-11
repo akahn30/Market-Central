@@ -93,6 +93,10 @@ def register_marketplace_commands(
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             return False
 
+    # Expose the same updater to the startup expiry worker. Assigned to the
+    # instance (not the class), it keeps the expected (guild, listing) signature.
+    setattr(client, "_marketplace_update_listing", update_published_listing)
+
     class ListingBrowserView(discord.ui.View):
         def __init__(self, listings: list[dict[str, Any]]) -> None:
             super().__init__(timeout=180)

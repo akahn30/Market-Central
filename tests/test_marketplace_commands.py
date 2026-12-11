@@ -30,6 +30,7 @@ class MarketplaceCommandRegistrationTests(unittest.TestCase):
                 discord.Color.blurple(),
             )
 
+            self.assertTrue(callable(getattr(client, "_marketplace_update_listing", None)))
             roots = tree.get_commands()
             root_names = {command.name for command in roots}
             self.assertEqual(root_names, {"market", "seller", "listing"})
