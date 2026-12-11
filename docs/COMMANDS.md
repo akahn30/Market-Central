@@ -50,6 +50,19 @@
 - `/directory setup channel`, `/directory publish invite description`, `/directory bump`.
 - Directory bumps refresh the Market Central server listing inside this Discord server with a six-hour cooldown.
 
+## Community features
+- `/community starboard channel [threshold]` - Publish messages reaching the star threshold to a separate text channel.
+- `/community sticky-set channel message`, `/community sticky-remove channel` - Repost one configured reminder after each member text message.
+- `/community auto-thread channel enabled` - Create a discussion thread for each new text message in the selected channel. Market Central needs Create Public Threads and Send Messages in Threads there.
+- Starboard posting needs View Channel, Read Message History, Send Messages, and Embed Links in the source and destination channels. Sticky messages need Send Messages and Manage Messages in their configured channel so the previous copy can be removed.
+- `/birthdays setup channel`, `/birthdays set MM-DD`, `/birthdays clear` - Opt-in birthday announcements. Only month/day are stored; each member can remove their date at any time.
+- `/events add title starts_at channel`, `/events list`, `/events remove event_id` - Schedule a one-time event and post its reminder about 10 minutes before start. `starts_at` must include an ISO-8601 timezone, for example `2026-12-20T18:30:00-05:00`.
+- `/economy balance [member]`, `/economy daily`, `/economy coinflip wager choice` - Server-local virtual coins; daily claims award 100 coins and wagers are limited to 10,000. Coins have no cash value and cannot be transferred or purchased.
+- `/templates save kind name title body`, `/templates list`, `/templates post name` - Store and publish `embed`, `welcome`, and `rules` templates. `{server}` and `{mention}` placeholders are supported; user mentions are not pinged automatically.
+- `/voice ...` continues to provide private temporary voice rooms; `/partners ...` remains the partner/ad rotation manager.
+
+Social alerts for Twitch, YouTube, X, or TikTok and music playback are not implemented. They require distinct provider API access/credentials or a supported audio backend; no unsupported integration is advertised as active.
+
 ## Webhooks and status
 - `/webhooks create channel` - Create and test a branded webhook; its token is shown ephemerally and is not stored.
 - `/announce channel title message` - Publish a branded announcement.
