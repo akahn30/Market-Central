@@ -11,6 +11,7 @@
   const toast = document.querySelector("#toast");
   let csrf = "";
   let selectedGuild = "";
+  let auditGuildChannels = [];
   let lastFeedKey = "";
   let toastTimer;
   let communityPostType = "prompt";
@@ -28,6 +29,15 @@
     collaboration: "Find collaborators",
     introduction: "Introduction prompt",
     announcement: "Announcement",
+  };
+  const auditEventLabels = {
+    message_edit: "Message edited",
+    message_delete: "Message deleted",
+    member_join: "Member joined",
+    member_leave: "Member left",
+    voice: "Voice activity",
+    role_change: "Role changed",
+    ban: "Ban or unban",
   };
 
   async function request(path, options = {}) {
@@ -213,6 +223,160 @@
     ]);
   }
 
+  function updateAuditChannel(select, selected, guildChannels) {
+    const previous = select.value;
+    select.replaceChildren();
+    const empty = document.createElement("option");
+    empty.value = "";
+    empty.textContent = "Do not post to a channel";
+    select.append(empty);
+    for (const channel of guildChannels) {
+      const option = document.createElement("option");
+      option.value = channel.id;
+      option.textContent = `#${channel.name}`;
+      select.append(option);
+    }
+    const preferred = guildChannels.some((channel) => channel.id === previous)
+      ? previous
+      : selected;
+    if (preferred && guildChannels.some((channel) => channel.id === preferred)) {
+      select.value = preferred;
+    }
+    select.disabled = !guildChannels.length;
+  }
+
+  function renderAuditComparison(value, period, currentSelector, changeSelector) {
+    const current = Number(value?.current || 0);
+    const previous = Number(value?.previous || 0);
+    document.querySelector(currentSelector).textContent =
+      `${current.toLocaleString()} activity items`;
+    const change = value?.change_percent;
+    let message = `Previous ${period}: ${previous.toLocaleString()} activity items`;
+    if (change !== null && change !== undefined) {
+      const direction = change > 0 ? "up" : change < 0 ? "down" : "unchanged";
+      message += ` · ${direction} ${Math.abs(change)}%`;
+    }
+    document.querySelector(changeSelector).textContent = message;
+  }
+
+  function renderAudit(state) {
+    const settings = state.settings || {};
+    const analytics = state.analytics || {};
+    const guildChannels = auditGuildChannels;
+    document.querySelectorAll("[data-log-channel]").forEach((select) => {
+      const type = select.dataset.logChannel;
+      updateAuditChannel(select, settings.channels?.[type] || "", guildChannels);
+    });
+    updateAuditChannel(
+      document.querySelector("#audit-weekly-channel"),
+      settings.weekly_channel_id || "",
+      guildChannels,
+    );
+    document.querySelector("#audit-retention").value =
+      String(settings.retention_days || 90);
+    document.querySelector("#audit-export").href =
+      `/api/logs/export?guild_id=${encodeURIComponent(selectedGuild)}`;
+    document.querySelector("#audit-retention-note").textContent =
+      `Logs are kept for ${settings.retention_days || 90} days. Recent events show the latest 100.`;
+
+    renderAuditComparison(
+      analytics.week_over_week, "week", "#audit-week-current", "#audit-week-change",
+    );
+    renderAuditComparison(
+      analytics.month_over_month, "month", "#audit-month-current", "#audit-month-change",
+    );
+
+    const hours = analytics.heatmap || [];
+    const maximum = Math.max(0, ...hours);
+    const heatmap = document.querySelector("#audit-heatmap");
+    heatmap.replaceChildren();
+    for (let hour = 0; hour < 24; hour += 1) {
+      const count = Number(hours[hour] || 0);
+      const cell = document.createElement("div");
+      cell.className = "audit-hour";
+      cell.setAttribute("role", "listitem");
+      cell.setAttribute(
+        "aria-label",
+        `${String(hour).padStart(2, "0")}:00 UTC, ${count} activity items`,
+      );
+      cell.title = `${String(hour).padStart(2, "0")}:00 UTC · ${count} activity items`;
+      cell.style.setProperty(
+        "--hour-intensity",
+        maximum ? String(0.06 + (count / maximum) * 0.6) : "0.04",
+      );
+      const label = document.createElement("span");
+      label.textContent = String(hour).padStart(2, "0");
+      const total = document.createElement("span");
+      total.textContent = count.toLocaleString();
+      cell.append(label, total);
+      heatmap.append(cell);
+    }
+
+    const inviters = document.querySelector("#audit-inviters");
+    inviters.replaceChildren();
+    for (const inviter of analytics.top_inviters || []) {
+      const item = document.createElement("li");
+      const name = document.createElement("span");
+      name.textContent = inviter.name;
+      const count = document.createElement("span");
+      count.textContent = `${Number(inviter.invites).toLocaleString()} joins`;
+      item.append(name, count);
+      inviters.append(item);
+    }
+    if (!inviters.childElementCount) {
+      const empty = document.createElement("li");
+      empty.className = "engagement-empty";
+      empty.textContent = "Invite tracking has no attributed joins yet.";
+      inviters.append(empty);
+    }
+
+    const logList = document.querySelector("#audit-log-list");
+    logList.replaceChildren();
+    for (const record of state.logs || []) {
+      const row = document.createElement("article");
+      row.className = "audit-log-row";
+      const type = document.createElement("span");
+      type.className = "audit-log-type";
+      type.textContent = auditEventLabels[record.event_type] || "Server event";
+      const timestamp = document.createElement("time");
+      timestamp.className = "audit-log-time";
+      timestamp.dateTime = record.created_at;
+      const date = new Date(record.created_at);
+      timestamp.textContent = Number.isNaN(date.getTime())
+        ? record.created_at
+        : date.toLocaleString(undefined, { timeZone: "UTC", timeZoneName: "short" });
+      const detail = document.createElement("p");
+      detail.className = "audit-log-detail";
+      detail.textContent = record.detail;
+      row.append(type, timestamp, detail);
+      logList.append(row);
+    }
+    if (!logList.childElementCount) {
+      const empty = document.createElement("div");
+      empty.className = "ticket-empty";
+      empty.textContent = "No server events recorded yet.";
+      logList.append(empty);
+    }
+  }
+
+  async function refreshAudit() {
+    if (app.hidden || !selectedGuild) return;
+    try {
+      const result = await request(
+        `/api/logging?guild_id=${encodeURIComponent(selectedGuild)}`,
+      );
+      renderAudit(result);
+    } catch (error) {
+      if (error.status === 401) {
+        setSignedIn(false);
+      } else {
+        const status = document.querySelector("#audit-settings-status");
+        status.textContent = error.message;
+        status.classList.add("error");
+      }
+    }
+  }
+
   function selectCommunityPostType(type) {
     communityPostType = type;
     document.querySelectorAll("[data-community-type]").forEach((button) => {
@@ -238,6 +402,7 @@
       }
       updateSelect(guildSelect, state.guilds, state.selected_guild_id, "No servers available");
       updateSelect(channelSelect, state.channels, "", "No text channels available");
+      auditGuildChannels = state.channels;
       updateSelect(
         communityChannelSelect, state.channels, channelSelect.value, "No text channels available",
       );
@@ -257,6 +422,7 @@
       document.querySelector("#cap-members").textContent = "Not used by this panel";
       updateCommunityPreview();
       renderEngagement(state.engagement);
+      refreshAudit();
     } catch (error) {
       if (error.status === 401) {
         setSignedIn(false);
@@ -557,6 +723,7 @@
     await refreshState();
     await refreshMessages();
     await refreshTickets();
+    await refreshAudit();
   }
 
   loginForm.addEventListener("submit", async (event) => {
@@ -582,6 +749,39 @@
     refreshState();
     refreshMessages();
     refreshTickets();
+    refreshAudit();
+  });
+
+  document.querySelector("#audit-settings").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = document.querySelector("#audit-save");
+    const status = document.querySelector("#audit-settings-status");
+    button.disabled = true;
+    status.textContent = "";
+    status.classList.remove("error");
+    const channels = {};
+    document.querySelectorAll("[data-log-channel]").forEach((select) => {
+      channels[select.dataset.logChannel] = select.value;
+    });
+    try {
+      await request("/api/logging/config", {
+        method: "POST",
+        body: JSON.stringify({
+          guild_id: selectedGuild,
+          retention_days: Number(document.querySelector("#audit-retention").value),
+          weekly_channel_id: document.querySelector("#audit-weekly-channel").value,
+          channels,
+        }),
+      });
+      status.textContent = "Log settings saved.";
+      showToast("Log settings saved.");
+      await refreshAudit();
+    } catch (error) {
+      status.textContent = error.message;
+      status.classList.add("error");
+    } finally {
+      button.disabled = false;
+    }
   });
 
   document.querySelector("#ticket-search").addEventListener("input", () => {
@@ -731,4 +931,5 @@
   setInterval(refreshState, 12000);
   setInterval(refreshMessages, 2500);
   setInterval(refreshTickets, 15000);
+  setInterval(refreshAudit, 30000);
 })();

@@ -1,17 +1,37 @@
 """Market Central Discord community bot: tickets, welcomes and branded integrations."""
 from __future__ import annotations
-import io, logging, os, re, sqlite3
+
+import io
+import logging
+import os
+import re
+import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
 import discord
 from discord import app_commands
+from discord.ext import tasks
 from dotenv import load_dotenv
-from marketplace import init_marketplace_db
-from marketplace_discord import (register_marketplace_commands, start_marketplace_expiry_task,
-                                 stop_marketplace_expiry_task)
+
+from audit_service import (
+    get_audit_analytics,
+    get_audit_channel,
+    get_audit_settings,
+    init_audit_schema,
+    mark_weekly_summary_sent,
+    record_audit_event,
+    record_message_activity,
+)
 from community_features import register_community_features, stop_community_features
+from marketplace import init_marketplace_db
+from marketplace_discord import (
+    register_marketplace_commands,
+    start_marketplace_expiry_task,
+    stop_marketplace_expiry_task,
+)
 from ticket_service import (
     add_ticket_category,
     claim_ticket,
@@ -73,6 +93,7 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS tickets_open_idx ON tickets(guild_id, opener_id, status);
         """)
         init_ticket_schema(conn)
+        init_audit_schema(conn)
     init_marketplace_db(DB_PATH)
 
 
@@ -497,6 +518,8 @@ class MarketCentralClient(discord.Client):
         else:
             self._web_panel = None
             log.warning("Web panel is disabled. Set a strong PANEL_PASSWORD to enable it.")
+        if not self._weekly_audit_summaries.is_running():
+            self._weekly_audit_summaries.start()
         await start_marketplace_expiry_task(self, DB_PATH, self._marketplace_update_listing)
         self.add_view(TicketPanelView())
         self.add_view(TicketCloseView())
@@ -518,6 +541,8 @@ class MarketCentralClient(discord.Client):
         web_panel = getattr(self, "_web_panel", None)
         if web_panel is not None:
             web_panel.stop()
+        if self._weekly_audit_summaries.is_running():
+            self._weekly_audit_summaries.cancel()
         await stop_marketplace_expiry_task(self)
         await stop_community_features(self)
         await super().close()
@@ -528,6 +553,62 @@ class MarketCentralClient(discord.Client):
         community_handler = getattr(self, "_community_on_ready", None)
         if community_handler is not None:
             await community_handler()
+
+    async def _send_weekly_audit_summaries(self) -> None:
+        now = datetime.now(timezone.utc)
+        if now.weekday() != 0 or now.hour < 9:
+            return
+        week = now.isocalendar()
+        week_key = f"{week.year}-W{week.week:02d}"
+        for guild in self.guilds:
+            try:
+                settings = get_audit_settings(DB_PATH, guild.id)
+                channel_id = settings["weekly_channel_id"]
+                if not channel_id or settings["last_summary_week"] == week_key:
+                    continue
+                channel = guild.get_channel(int(channel_id))
+                if not isinstance(channel, discord.TextChannel):
+                    continue
+                analytics = get_audit_analytics(DB_PATH, guild.id, guild, now)
+                month_activity = analytics["month_over_month"]
+                busiest = analytics["busiest_hour"]
+                busiest_text = f"{busiest:02d}:00 UTC" if busiest is not None else "No activity"
+                summary = discord.Embed(
+                    title="Your weekly community summary",
+                    description=(
+                        f"Activity last week: **{analytics['last_full_week']}** "
+                        f"(week before: {analytics['week_before_last']})\n"
+                        f"Activity this month: **{month_activity['current']}** "
+                        f"(previous month: {month_activity['previous']})\n"
+                        f"Busiest hour in the past 30 days: **{busiest_text}**"
+                    ),
+                    color=GREEN,
+                    timestamp=now,
+                )
+                inviters = analytics["top_inviters"]
+                if inviters:
+                    summary.add_field(
+                        name="Top inviters",
+                        value="\n".join(
+                            f"{item['name']}: {item['invites']}"
+                            for item in inviters[:3]
+                        ),
+                        inline=False,
+                    )
+                await channel.send(
+                    embed=summary, allowed_mentions=discord.AllowedMentions.none(),
+                )
+                mark_weekly_summary_sent(DB_PATH, guild.id, week_key)
+            except (sqlite3.Error, discord.HTTPException, ValueError):
+                log.exception("Could not send weekly analytics summary for guild %s", guild.id)
+
+    @tasks.loop(hours=1)
+    async def _weekly_audit_summaries(self) -> None:
+        await self._send_weekly_audit_summaries()
+
+    @_weekly_audit_summaries.before_loop
+    async def _wait_for_audit_summary_ready(self) -> None:
+        await self.wait_until_ready()
 
     async def manage_ticket(
         self, guild_id: int, ticket_id: int, action: str, payload: dict[str, str],
@@ -909,6 +990,10 @@ register_community_features(client, tree, DB_PATH, BRAND, make_embed, GREEN, PUR
 
 @client.event
 async def on_member_join(member: discord.Member) -> None:
+    await write_audit_event(
+        member.guild, "member_join", f"{member.mention} joined the server.",
+        subject_id=member.id,
+    )
     if MEMBER_INTENT:
         settings = get_config(member.guild.id)
         channel = member.guild.get_channel(settings.get("welcome_channel_id") or 0)
@@ -928,7 +1013,38 @@ async def on_member_join(member: discord.Member) -> None:
 
 
 @client.event
+async def on_member_remove(member: discord.Member) -> None:
+    await write_audit_event(
+        member.guild, "member_leave", f"{member} left the server.",
+        subject_id=member.id,
+    )
+
+
+@client.event
+async def on_member_update(before: discord.Member, after: discord.Member) -> None:
+    before_roles = {role.id: role.name for role in before.roles}
+    after_roles = {role.id: role.name for role in after.roles}
+    added = [name for role_id, name in after_roles.items() if role_id not in before_roles]
+    removed = [name for role_id, name in before_roles.items() if role_id not in after_roles]
+    if added or removed:
+        changes = []
+        if added:
+            changes.append(f"Added: {', '.join(added)}")
+        if removed:
+            changes.append(f"Removed: {', '.join(removed)}")
+        await write_audit_event(
+            after.guild, "role_change", f"Roles changed for {after.mention}. {'; '.join(changes)}",
+            subject_id=after.id,
+        )
+
+
+@client.event
 async def on_message(message: discord.Message) -> None:
+    if message.guild is not None and not message.author.bot:
+        try:
+            record_message_activity(DB_PATH, message.guild.id, message.created_at)
+        except sqlite3.Error:
+            log.exception("Could not record message activity for guild %s", message.guild.id)
     web_panel = getattr(client, "_web_panel", None)
     if web_panel is not None:
         web_panel.capture_message(message)
@@ -938,14 +1054,120 @@ async def on_message(message: discord.Message) -> None:
 
 
 @client.event
+async def on_message_edit(before: discord.Message, after: discord.Message) -> None:
+    if after.guild is None or after.author.bot:
+        return
+    before_attachments = tuple(attachment.id for attachment in before.attachments)
+    after_attachments = tuple(attachment.id for attachment in after.attachments)
+    if before.content == after.content and before_attachments == after_attachments:
+        return
+    before_text = before.content or "(content unavailable)"
+    after_text = after.content or "(content unavailable)"
+    change_details = (
+        f"Before: {before_text[:700]}\nAfter: {after_text[:700]}"
+        if before.content != after.content
+        else f"Attachments changed from {len(before_attachments)} to {len(after_attachments)}."
+    )
+    await write_audit_event(
+        after.guild,
+        "message_edit",
+        f"{after.author.mention} edited a message in {after.channel.mention}.\n"
+        f"{change_details}",
+        subject_id=after.author.id,
+        channel_id=after.channel.id,
+    )
+
+
+@client.event
+async def on_message_delete(message: discord.Message) -> None:
+    if message.guild is None or message.author.bot:
+        return
+    content = message.content or "(content unavailable)"
+    await write_audit_event(
+        message.guild,
+        "message_delete",
+        f"{message.author.mention} deleted a message in {message.channel.mention}.\n"
+        f"Content: {content[:1400]}\nAttachments: {len(message.attachments)}",
+        subject_id=message.author.id,
+        channel_id=message.channel.id,
+    )
+
+
+@client.event
+async def on_member_ban(guild: discord.Guild, user: discord.User) -> None:
+    await write_audit_event(
+        guild, "ban", f"{user} was banned from the server.", subject_id=user.id,
+    )
+
+
+@client.event
+async def on_member_unban(guild: discord.Guild, user: discord.User) -> None:
+    await write_audit_event(
+        guild, "ban", f"{user} was unbanned from the server.", subject_id=user.id,
+    )
+
+
+@client.event
 async def on_voice_state_update(
     member: discord.Member,
     before: discord.VoiceState,
     after: discord.VoiceState,
 ) -> None:
+    if before.channel != after.channel or (
+        before.mute, before.deaf, before.self_mute, before.self_deaf
+    ) != (
+        after.mute, after.deaf, after.self_mute, after.self_deaf
+    ):
+        before_channel = before.channel.mention if before.channel else "not in voice"
+        after_channel = after.channel.mention if after.channel else "not in voice"
+        await write_audit_event(
+            member.guild, "voice",
+            f"{member.mention}: {before_channel} → {after_channel}.",
+            subject_id=member.id,
+            channel_id=after.channel.id if after.channel else (
+                before.channel.id if before.channel else None
+            ),
+        )
     community_handler = getattr(client, "_community_on_voice_state_update", None)
     if community_handler is not None:
         await community_handler(member, before, after)
+
+
+async def write_audit_event(
+    guild: discord.Guild,
+    event_type: str,
+    detail: str,
+    actor_id: int | None = None,
+    subject_id: int | None = None,
+    channel_id: int | None = None,
+) -> None:
+    try:
+        record_audit_event(
+            DB_PATH, guild.id, event_type, detail, actor_id, subject_id, channel_id,
+        )
+        target_id = get_audit_channel(DB_PATH, guild.id, event_type)
+    except sqlite3.Error:
+        log.exception("Could not save %s event for guild %s", event_type, guild.id)
+        return
+    if target_id is None:
+        return
+    target = guild.get_channel(target_id)
+    if not isinstance(target, discord.TextChannel):
+        return
+    card = discord.Embed(
+        title=f"Server log: {event_type.replace('_', ' ').title()}",
+        description=detail[:4000],
+        color=PURPLE,
+        timestamp=discord.utils.utcnow(),
+    )
+    if subject_id is not None:
+        card.add_field(name="Member ID", value=str(subject_id), inline=True)
+    if actor_id is not None and actor_id != subject_id:
+        card.add_field(name="Actor ID", value=str(actor_id), inline=True)
+    try:
+        await target.send(embed=card, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        log.exception("Could not send %s log to channel %s", event_type, target_id)
 
 
 def main() -> None:

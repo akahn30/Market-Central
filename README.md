@@ -15,7 +15,7 @@ Market Central is the first-party Discord community and marketplace bot. It cons
 - XP levels, safe level-up role rewards, and daily check-ins with streak bonuses.
 - Hourly community partner spotlights and a first-party in-server server directory.
 - Branded webhook creation and announcement embeds.
-- A password-protected web operations panel with live chat, ticket search and management, transcript viewing, announcement publishing, XP activity, check-ins, role visibility, and guided community posts.
+- A password-protected web operations panel with live chat, ticket search and management, transcript viewing, announcement publishing, XP activity, check-ins, role visibility, guided community posts, retained event logs, and community analytics.
 
 ## Setup
 Run `/setup` to initialize welcome and tickets, then use `/community-status` and the feature-specific setup commands in [docs/COMMANDS.md](docs/COMMANDS.md). The bot uses the existing SQLite database on Railway's persistent `/app/data` volume. Marketplace and community tables are added without deleting existing ticket configuration or listings.
