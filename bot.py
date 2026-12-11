@@ -8,6 +8,8 @@ from typing import Any
 import discord
 from discord import app_commands
 from dotenv import load_dotenv
+from marketplace import init_marketplace_db
+from marketplace_discord import register_marketplace_commands, start_marketplace_expiry_task
 
 load_dotenv()
 BRAND = os.getenv("BRAND_NAME", "Market Central").strip() or "Market Central"
@@ -52,6 +54,7 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS tickets_open_idx ON tickets(guild_id, opener_id, status);
         """)
+    init_marketplace_db(DB_PATH)
 
 
 def get_config(guild_id: int) -> dict[str, Any]:
@@ -332,6 +335,7 @@ async def close_ticket(interaction: discord.Interaction) -> None:
 class MarketCentralClient(discord.Client):
     async def setup_hook(self) -> None:
         init_db()
+        await start_marketplace_expiry_task(self, DB_PATH, self._marketplace_update_listing)
         self.add_view(TicketPanelView())
         self.add_view(TicketCloseView())
         try:
@@ -355,6 +359,7 @@ intents = discord.Intents.default()
 intents.members = MEMBER_INTENT
 client = MarketCentralClient(intents=intents)
 tree = app_commands.CommandTree(client)
+register_marketplace_commands(tree, client, DB_PATH, BRAND, make_embed, GREEN, PURPLE)
 
 
 @tree.command(name="ping", description="Check whether Market Central is responding.")
