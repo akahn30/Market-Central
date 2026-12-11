@@ -23,9 +23,20 @@ Use Python 3.12:
 
 Set DISCORD_BOT_TOKEN in .env. Never commit .env.
 
+## Private web panel
+
+1. Set a unique `PANEL_PASSWORD` with at least 14 characters in `.env` or the host's secret store. The panel remains disabled if the password is blank.
+2. Keep the default `PANEL_HOST=127.0.0.1` for local use, then open `http://127.0.0.1:8080`.
+3. If it must be reachable over the internet, bind with `PANEL_HOST=0.0.0.0`, use the host's HTTPS reverse proxy/domain, and restrict access at the network layer. The panel rejects requests unless the proxy marks them `X-Forwarded-Proto: https`; ensure the trusted proxy overwrites this header and the listener is not directly reachable. Never expose the panel over plain HTTP.
+4. To view message text, enable `ENABLE_MESSAGE_CONTENT_INTENT=true` and the matching privileged intent in the Discord Developer Portal. This also enables the bot's existing XP and repeated-message features.
+
+The panel shows messages from server channels the bot can access, including private support channels. The latest 200 messages are held only in process memory and disappear when the bot stops; they are not added to SQLite or written to logs. Anyone with the panel password can read them. The panel can post messages to standard text channels as the bot, with mentions disabled. Discord permissions still apply. It does not expose moderation actions, credentials, or remote process/restart controls.
+
 ## Railway
 
 The worker starts with `python bot.py`. DISCORD_BOT_TOKEN is stored as a Railway secret. DATABASE_PATH must be `/app/data/market_central.sqlite3` and the persistent volume is mounted at `/app/data`. Do not detach or delete that volume unless you intend to remove ticket and configuration data.
+
+The same Railway service serves both the Discord bot and its password-protected website. Set `PANEL_PASSWORD` as a Railway secret; the app automatically binds to `0.0.0.0` and listens on Railway's injected `PORT` (do not set `PANEL_HOST` or `PANEL_PORT`). In the service's **Settings → Networking**, generate a Railway domain. Open that HTTPS domain to reach the sign-in page. Railway terminates HTTPS and forwards requests to the service; the panel requires the `X-Forwarded-Proto: https` header. Keep the service's assigned port private and do not expose a separate plain-HTTP route.
 
 ## Server setup
 

@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111a24">
+  <meta name="description" content="Private operations panel for the Market Central Discord bot.">
+  <title>Market Central | Operations</title>
+  <link rel="stylesheet" href="/assets/panel.css">
+  <script src="/assets/panel.js" defer></script>
+</head>
+<body>
+  <div id="login" class="login-shell">
+    <section class="login-card" aria-labelledby="login-title">
+      <a class="wordmark" href="/" aria-label="Market Central home">
+        <span class="brand-mark" aria-hidden="true">M</span>
+        <span>Market Central</span>
+      </a>
+      <div class="login-copy">
+        <p class="eyebrow">Private operations</p>
+        <h1 id="login-title">Your community,<br>in view.</h1>
+        <p>Sign in to monitor activity and manage the bot.</p>
+      </div>
+      <form id="login-form">
+        <label for="password">Panel password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password"
+               required minlength="14" autofocus>
+        <button class="button button-primary" type="submit">Unlock panel</button>
+        <p id="login-error" class="form-error" role="alert"></p>
+      </form>
+      <p class="login-foot">This private panel is not part of Discord.</p>
+    </section>
+    <div class="login-art" aria-hidden="true">
+      <div class="orbit orbit-one"></div>
+      <div class="orbit orbit-two"></div>
+      <div class="orbit orbit-three"></div>
+      <div class="art-caption"><span class="live-dot"></span> A clearer view of your server</div>
+    </div>
+  </div>
+
+  <div id="app" class="app-shell" hidden>
+    <aside class="sidebar">
+      <a class="wordmark" href="/" aria-label="Market Central">
+        <span class="brand-mark" aria-hidden="true">M</span>
+        <span>Market Central</span>
+      </a>
+      <p class="nav-heading">Workspace</p>
+      <nav aria-label="Main navigation">
+        <a class="nav-link active" href="#overview" aria-current="page"><span class="nav-icon">•</span> Overview</a>
+        <a class="nav-link" href="#live-chat"><span class="nav-icon">≡</span> Live chat</a>
+        <a class="nav-link" href="#controls"><span class="nav-icon">+</span> Bot controls</a>
+      </nav>
+      <div class="sidebar-bottom">
+        <div class="privacy-note"><span class="privacy-icon">◆</span><span>Chat activity stays in memory and clears when the bot stops.</span></div>
+        <button id="logout" class="logout-button" type="button">Sign out <span aria-hidden="true">↗</span></button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div class="mobile-brand"><span class="brand-mark" aria-hidden="true">M</span> Market Central</div>
+        <div class="server-select-wrap">
+          <label class="sr-only" for="guild-select">Choose a Discord server</label>
+          <select id="guild-select" aria-label="Choose a Discord server"></select>
+        </div>
+        <div id="connection" class="connection"><span class="status-dot"></span><span>Connecting</span></div>
+      </header>
+
+      <div class="page">
+        <section id="overview" class="page-intro">
+          <div>
+            <p class="eyebrow">Operations desk</p>
+            <h1>Good to have you here.</h1>
+            <p class="intro-copy">A live view of your Market Central community.</p>
+          </div>
+          <div class="updated-label"><span class="pulse-mark"></span> Updating live</div>
+        </section>
+
+        <section class="stat-grid" aria-label="Server overview">
+          <article class="stat-card">
+            <div class="stat-top"><span class="stat-icon mint">M</span><span class="stat-label">Bot status</span></div>
+            <p id="bot-status" class="stat-value">—</p>
+            <p id="bot-latency" class="stat-note">Waiting for connection</p>
+          </article>
+          <article class="stat-card">
+            <div class="stat-top"><span class="stat-icon blue">L</span><span class="stat-label">Active listings</span></div>
+            <p id="listing-count" class="stat-value">—</p>
+            <p class="stat-note">Visible in this server</p>
+          </article>
+          <article class="stat-card">
+            <div class="stat-top"><span class="stat-icon gold">T</span><span class="stat-label">Open support tickets</span></div>
+            <p id="ticket-count" class="stat-value">—</p>
+            <p class="stat-note">Awaiting a reply or resolution</p>
+          </article>
+          <article class="stat-card">
+            <div class="stat-top"><span class="stat-icon violet">#</span><span class="stat-label">Text channels</span></div>
+            <p id="channel-count" class="stat-value">—</p>
+            <p class="stat-note">Available to the bot</p>
+          </article>
+        </section>
+
+        <div class="content-grid">
+          <section id="live-chat" class="panel activity-panel" aria-labelledby="activity-title">
+            <div class="panel-heading">
+              <div>
+                <h2 id="activity-title">Live chat</h2>
+                <p>Recent messages from channels the bot can access.</p>
+              </div>
+              <span class="live-badge"><span class="live-dot"></span> LIVE</span>
+            </div>
+            <div id="intent-notice" class="notice" hidden></div>
+            <div id="message-feed" class="message-feed" aria-live="polite">
+              <div class="empty-state"><span class="empty-mark">◌</span><p>Waiting for the next message</p></div>
+            </div>
+            <p class="feed-footnote">Messages are temporary and are not saved to the database.</p>
+          </section>
+
+          <section id="controls" class="panel control-panel" aria-labelledby="control-title">
+            <div class="panel-heading">
+              <div>
+                <h2 id="control-title">Send a message</h2>
+                <p>Post an announcement to a channel as the bot.</p>
+              </div>
+              <span class="control-mark">↗</span>
+            </div>
+            <form id="send-form" class="send-form">
+              <label for="channel-select">Channel</label>
+              <select id="channel-select" required></select>
+              <label for="message-content">Message</label>
+              <textarea id="message-content" maxlength="2000" rows="6"
+                        placeholder="Write an update for your community…" required></textarea>
+              <div class="composer-meta"><span>Up to 2,000 characters</span><span id="char-count">0 / 2,000</span></div>
+              <button id="send-button" class="button button-primary" type="submit">Send message</button>
+              <p class="send-hint">Mentions are disabled to prevent accidental pings.</p>
+              <p id="send-status" class="form-status" role="status"></p>
+            </form>
+          </section>
+        </div>
+
+        <section class="panel system-panel" aria-labelledby="system-title">
+          <div class="panel-heading">
+            <div>
+              <h2 id="system-title">Bot capabilities</h2>
+              <p>Current access and message visibility for this instance.</p>
+            </div>
+          </div>
+          <div class="capability-list">
+            <div class="capability-row"><span class="capability-name"><span class="capability-icon">●</span> Discord connection</span><span id="cap-connection" class="capability-state">Checking</span></div>
+            <div class="capability-row"><span class="capability-name"><span class="capability-icon">≡</span> Live message content</span><span id="cap-content" class="capability-state">Checking</span></div>
+            <div class="capability-row"><span class="capability-name"><span class="capability-icon">◇</span> Server members intent</span><span id="cap-members" class="capability-state">Not used by this panel</span></div>
+          </div>
+          <p class="system-footnote">Live chat requires Discord’s Message Content Intent. The panel cannot restart the bot or override Discord permissions.</p>
+        </section>
+        <footer class="footer">Market Central <span>·</span> Private operations panel</footer>
+      </div>
+    </main>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

@@ -14,5 +14,6 @@
 - Moderation commands enforce actor permissions, bot permissions and Discord role hierarchy. The bot must be above members it is expected to timeout, kick or ban.
 - Server Members Intent is off by default. Enable it in the Discord Developer Portal, then set `ENABLE_MEMBER_INTENT=true` in Railway.
 - Message Content Intent is off by default. Enable it in the Discord Developer Portal, then set `ENABLE_MESSAGE_CONTENT_INTENT=true` in Railway.
+- The optional web panel is disabled until `PANEL_PASSWORD` is configured. Use a unique password, keep the listener on localhost unless needed, and only expose it behind HTTPS and network access controls. Its live feed includes messages in channels the bot can see (including private support channels); the most recent 200 messages are memory-only and are not logged or persisted. Access is available to anyone who has the panel password.
 - Referral attribution is best effort. Vanity invites, deleted/unknown invites, missing access and races can produce an unknown inviter.
 - The built-in partner rotation and directory only post to configured channels in this guild. They do not replace external DISBOARD or Guilds.me network reach.

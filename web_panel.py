@@ -1,0 +1,452 @@
+"""Password-protected operations panel for the Market Central Discord bot."""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import os
+import secrets
+import sqlite3
+import threading
+import time
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import dataclass
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+import discord
+
+log = logging.getLogger("market_central.panel")
+SESSION_COOKIE = "market_central_session"
+SESSION_TTL_SECONDS = 12 * 60 * 60
+MAX_REQUEST_BYTES = 16 * 1024
+MAX_MESSAGES = 200
+
+
+def resolve_panel_binding(environ: Mapping[str, str] | None = None) -> tuple[str, int]:
+    settings = os.environ if environ is None else environ
+    host = settings.get("PANEL_HOST", "").strip()
+    if not host:
+        host = "0.0.0.0" if settings.get("PORT") else "127.0.0.1"
+    raw_port = settings.get("PORT") or settings.get("PANEL_PORT", "8080")
+    try:
+        port = int(raw_port)
+    except ValueError as exc:
+        raise ValueError("PORT or PANEL_PORT must be a valid port number.") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError("PORT or PANEL_PORT must be between 1 and 65535.")
+    return host, port
+
+
+@dataclass
+class _Session:
+    csrf_token: str
+    expires_at: float
+
+
+class WebPanel:
+    def __init__(
+        self,
+        client: Any,
+        db_path: str | Path,
+        password: str,
+        host: str = "127.0.0.1",
+        port: int = 8080,
+        message_content_enabled: bool = False,
+    ) -> None:
+        if not password:
+            raise ValueError("A panel password is required.")
+        if len(password) < 14:
+            raise ValueError("PANEL_PASSWORD must contain at least 14 characters.")
+        if len(password) > 256:
+            raise ValueError("PANEL_PASSWORD must contain 256 characters or fewer.")
+        self.client = client
+        self.db_path = Path(db_path)
+        self.password = password.encode("utf-8")
+        self.host = host
+        self.port = port
+        self.message_content_enabled = message_content_enabled
+        self._sessions: dict[str, _Session] = {}
+        self._failed_logins: dict[str, deque[float]] = {}
+        self._messages: deque[dict[str, Any]] = deque(maxlen=MAX_MESSAGES)
+        self._lock = threading.RLock()
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._server is not None:
+            return
+        panel = self
+
+        class Handler(BaseHTTPRequestHandler):
+            server_version = "MarketCentralPanel"
+            sys_version = ""
+
+            def setup(self) -> None:
+                super().setup()
+                self.connection.settimeout(10)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                log.debug("Panel request from %s", self.client_address[0])
+
+            def _headers(self, content_type: str, length: int) -> None:
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(length))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'self'; script-src 'self'; style-src 'self'; "
+                    "connect-src 'self'; img-src 'self' data:; object-src 'none'; "
+                    "base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+                )
+
+            def _json(
+                self, status: int, value: Any, extra_headers: dict[str, str] | None = None
+            ) -> None:
+                body = json.dumps(value, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self._headers("application/json; charset=utf-8", len(body))
+                for key, header_value in (extra_headers or {}).items():
+                    self.send_header(key, header_value)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _text(self, status: int, value: str, content_type: str) -> None:
+                body = value.encode("utf-8")
+                self.send_response(status)
+                self._headers(content_type, len(body))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _read_json(self) -> dict[str, Any] | None:
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    return None
+                if length < 1 or length > MAX_REQUEST_BYTES:
+                    return None
+                try:
+                    value = json.loads(self.rfile.read(length))
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    return None
+                return value if isinstance(value, dict) else None
+
+            def _origin_is_same_host(self) -> bool:
+                origin = self.headers.get("Origin")
+                host = self.headers.get("Host")
+                if not origin or not host:
+                    return False
+                parsed = urlsplit(origin)
+                return (
+                    parsed.scheme in {"http", "https"}
+                    and parsed.netloc == host
+                    and not parsed.path
+                )
+
+            def _is_secure_request(self) -> bool:
+                if panel.host in {"127.0.0.1", "localhost", "::1"}:
+                    return True
+                forwarded_proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0]
+                return forwarded_proto.strip().lower() == "https"
+
+            def _session_token(self) -> str | None:
+                cookie = SimpleCookie()
+                try:
+                    cookie.load(self.headers.get("Cookie", ""))
+                except CookieError:
+                    return None
+                morsel = cookie.get(SESSION_COOKIE)
+                return morsel.value if morsel else None
+
+            def _session(self) -> tuple[str, _Session] | None:
+                token = self._session_token()
+                if not token:
+                    return None
+                now = time.time()
+                with panel._lock:
+                    session = panel._sessions.get(token)
+                    if session is None:
+                        return None
+                    if session.expires_at <= now:
+                        panel._sessions.pop(token, None)
+                        return None
+                    return token, session
+
+            def _authorized(self) -> tuple[str, _Session] | None:
+                session = self._session()
+                if session is None:
+                    self._json(401, {"error": "Sign in to continue."})
+                    return None
+                return session
+
+            def _require_write_auth(self) -> tuple[str, _Session] | None:
+                if not self._origin_is_same_host():
+                    self._json(403, {"error": "Request origin was rejected."})
+                    return None
+                session = self._authorized()
+                if session is None:
+                    return None
+                if not hmac.compare_digest(
+                    self.headers.get("X-CSRF-Token", "").encode("utf-8"),
+                    session[1].csrf_token.encode("utf-8"),
+                ):
+                    self._json(403, {"error": "Request token is invalid."})
+                    return None
+                return session
+
+            def do_GET(self) -> None:
+                if not self._is_secure_request():
+                    self._json(400, {"error": "Use the HTTPS endpoint for this panel."})
+                    return
+                path = urlsplit(self.path).path
+                if path in {"/", "/panel"}:
+                    self._text(200, (Path(__file__).parent / "docs" / "panel.html").read_text(
+                        encoding="utf-8"), "text/html; charset=utf-8")
+                elif path == "/assets/panel.css":
+                    self._text(200, (Path(__file__).parent / "docs" / "panel.css").read_text(
+                        encoding="utf-8"), "text/css; charset=utf-8")
+                elif path == "/assets/panel.js":
+                    self._text(200, (Path(__file__).parent / "docs" / "panel.js").read_text(
+                        encoding="utf-8"), "text/javascript; charset=utf-8")
+                elif path == "/api/session":
+                    session = self._session()
+                    if session is None:
+                        self._json(401, {"authenticated": False})
+                    else:
+                        self._json(200, {"authenticated": True, "csrf": session[1].csrf_token})
+                elif path == "/api/state":
+                    if self._authorized() is None:
+                        return
+                    guild_id = parse_qs(urlsplit(self.path).query).get("guild_id", [None])[0]
+                    try:
+                        state = panel._state(guild_id)
+                    except (sqlite3.Error, ValueError):
+                        log.exception("Could not read panel state")
+                        self._json(500, {"error": "Panel data could not be loaded."})
+                    else:
+                        self._json(200, state)
+                elif path == "/api/messages":
+                    if self._authorized() is None:
+                        return
+                    guild_id = parse_qs(urlsplit(self.path).query).get("guild_id", [None])[0]
+                    with panel._lock:
+                        messages = list(panel._messages)
+                    if guild_id:
+                        messages = [
+                            message for message in messages if message["guild_id"] == guild_id
+                        ]
+                    self._json(200, {"messages": messages[-100:]})
+                else:
+                    self._json(404, {"error": "Not found."})
+
+            def do_POST(self) -> None:
+                if not self._is_secure_request():
+                    self._json(400, {"error": "Use the HTTPS endpoint for this panel."})
+                    return
+                path = urlsplit(self.path).path
+                if not self._origin_is_same_host():
+                    self._json(403, {"error": "Request origin was rejected."})
+                    return
+                body = self._read_json()
+                if body is None:
+                    self._json(400, {"error": "A valid JSON request is required."})
+                    return
+                if path == "/api/login":
+                    ip = self.client_address[0]
+                    now = time.time()
+                    with panel._lock:
+                        for address, history in list(panel._failed_logins.items()):
+                            while history and history[0] <= now - 600:
+                                history.popleft()
+                            if not history:
+                                panel._failed_logins.pop(address, None)
+                        attempts = panel._failed_logins.setdefault(ip, deque())
+                        if len(attempts) >= 5:
+                            self._json(
+                                429,
+                                {"error": "Too many sign-in attempts. Try again later."},
+                                {"Retry-After": "600"},
+                            )
+                            return
+                    supplied = body.get("password")
+                    valid = isinstance(supplied, str) and hmac.compare_digest(
+                        supplied.encode("utf-8"), panel.password)
+                    if not valid:
+                        with panel._lock:
+                            attempts.append(now)
+                        self._json(401, {"error": "That password was not accepted."})
+                        return
+                    token = secrets.token_urlsafe(32)
+                    csrf = secrets.token_urlsafe(32)
+                    with panel._lock:
+                        for existing_token, existing in list(panel._sessions.items()):
+                            if existing.expires_at <= now:
+                                panel._sessions.pop(existing_token, None)
+                        if len(panel._sessions) >= 100:
+                            self._json(429, {"error": "Too many active panel sessions."})
+                            return
+                        panel._sessions[token] = _Session(csrf, now + SESSION_TTL_SECONDS)
+                        panel._failed_logins.pop(ip, None)
+                    secure = "" if panel.host in {"127.0.0.1", "localhost", "::1"} else "; Secure"
+                    cookie = (f"{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; "
+                              f"Max-Age={SESSION_TTL_SECONDS}{secure}")
+                    self._json(200, {"authenticated": True, "csrf": csrf}, {"Set-Cookie": cookie})
+                elif path == "/api/logout":
+                    session = self._require_write_auth()
+                    if session is None:
+                        return
+                    with panel._lock:
+                        panel._sessions.pop(session[0], None)
+                    secure = "" if panel.host in {"127.0.0.1", "localhost", "::1"} else "; Secure"
+                    self._json(200, {"authenticated": False}, {
+                        "Set-Cookie": (f"{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; "
+                                       f"Max-Age=0{secure}")
+                    })
+                elif path == "/api/send":
+                    session = self._require_write_auth()
+                    if session is None:
+                        return
+                    channel_id = body.get("channel_id")
+                    guild_id = body.get("guild_id")
+                    content = body.get("content")
+                    if (not isinstance(channel_id, str) or not channel_id.isdecimal()
+                            or not isinstance(guild_id, str) or not guild_id.isdecimal()):
+                        self._json(400, {"error": "Choose a valid text channel."})
+                        return
+                    if not isinstance(content, str) or not content.strip() or len(content) > 2000:
+                        self._json(400, {"error": "Messages must contain 1 to 2,000 characters."})
+                        return
+                    future = asyncio.run_coroutine_threadsafe(
+                        panel._send_message(int(guild_id), int(channel_id), content.strip()),
+                        panel.client.loop)
+                    try:
+                        future.result(timeout=15)
+                    except (TimeoutError, discord.HTTPException):
+                        self._json(502, {"error": "Discord could not send that message."})
+                    except ValueError as exc:
+                        self._json(400, {"error": str(exc)})
+                    else:
+                        self._json(200, {"sent": True})
+                else:
+                    self._json(404, {"error": "Not found."})
+
+        try:
+            self._server = ThreadingHTTPServer((self.host, self.port), Handler)
+        except OSError:
+            log.exception("Could not start the web panel on %s:%d", self.host, self.port)
+            raise
+        self._server.daemon_threads = True
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, name="market-central-panel", daemon=True
+        )
+        self._thread.start()
+        log.info("Web panel listening on %s:%d", self.host, self.port)
+        if self.host not in {"127.0.0.1", "localhost", "::1"}:
+            log.warning(
+                "Panel is publicly bound; place it behind HTTPS and restrict network access."
+            )
+
+    def stop(self) -> None:
+        with self._lock:
+            self._messages.clear()
+            self._sessions.clear()
+            self._failed_logins.clear()
+        if self._server is None:
+            return
+        self._server.shutdown()
+        self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        self._server = None
+        self._thread = None
+
+    def capture_message(self, message: Any) -> None:
+        if message.guild is None or message.author.bot:
+            return
+        text = message.content if self.message_content_enabled else ""
+        if not text and not message.attachments:
+            return
+        record = {
+            "guild_id": str(message.guild.id),
+            "guild_name": message.guild.name,
+            "channel_id": str(message.channel.id),
+            "channel_name": getattr(message.channel, "name", "channel"),
+            "author": getattr(message.author, "display_name", str(message.author)),
+            "author_id": str(message.author.id),
+            "content": text[:2000],
+            "attachments": len(message.attachments),
+            "created_at": message.created_at.isoformat(),
+        }
+        with self._lock:
+            self._messages.append(record)
+
+    def _state(self, guild_id: str | None) -> dict[str, Any]:
+        guilds = list(self.client.guilds)
+        selected = next((guild for guild in guilds if str(guild.id) == guild_id), None)
+        if selected is None and guilds:
+            selected = guilds[0]
+        if selected is None:
+            return {
+                "connected": bool(self.client.is_ready()),
+                "bot_name": str(self.client.user) if self.client.user else "Market Central",
+                "latency_ms": (
+                    round(self.client.latency * 1000) if self.client.is_ready() else None
+                ),
+                "guilds": [],
+                "selected_guild_id": None,
+                "channels": [],
+                "stats": {"active_listings": 0, "open_tickets": 0},
+                "message_content_enabled": self.message_content_enabled,
+            }
+        with sqlite3.connect(self.db_path, timeout=5) as conn:
+            active_listings = conn.execute(
+                "SELECT COUNT(*) FROM market_listings WHERE guild_id=? AND status='active'",
+                (selected.id,),
+            ).fetchone()[0]
+            open_tickets = conn.execute(
+                "SELECT COUNT(*) FROM tickets WHERE guild_id=? AND status='open'",
+                (selected.id,),
+            ).fetchone()[0]
+        channels = [
+            {"id": str(channel.id), "name": channel.name, "category": channel.category.name
+             if channel.category else ""}
+            for channel in selected.text_channels
+        ]
+        return {
+            "connected": bool(self.client.is_ready()),
+            "bot_name": str(self.client.user) if self.client.user else "Market Central",
+            "latency_ms": round(self.client.latency * 1000) if self.client.is_ready() else None,
+            "guilds": [{"id": str(guild.id), "name": guild.name} for guild in guilds],
+            "selected_guild_id": str(selected.id),
+            "channels": channels,
+            "stats": {"active_listings": active_listings, "open_tickets": open_tickets},
+            "message_content_enabled": self.message_content_enabled,
+        }
+
+    async def _send_message(self, guild_id: int, channel_id: int, content: str) -> None:
+        guild = self.client.get_guild(guild_id)
+        channel = guild.get_channel(channel_id) if guild else None
+        if not isinstance(channel, discord.TextChannel):
+            raise ValueError("Choose a text channel.")
+        await channel.send(content, allowed_mentions=discord.AllowedMentions.none())
+
+
+def start_panel(
+    client: Any,
+    db_path: str | Path,
+    password: str,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    message_content_enabled: bool = False,
+) -> WebPanel:
+    panel = WebPanel(client, db_path, password, host, port, message_content_enabled)
+    panel.start()
+    return panel

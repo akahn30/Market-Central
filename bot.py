@@ -12,6 +12,7 @@ from marketplace import init_marketplace_db
 from marketplace_discord import (register_marketplace_commands, start_marketplace_expiry_task,
                                  stop_marketplace_expiry_task)
 from community_features import register_community_features, stop_community_features
+from web_panel import resolve_panel_binding, start_panel
 
 load_dotenv()
 BRAND = os.getenv("BRAND_NAME", "Market Central").strip() or "Market Central"
@@ -20,6 +21,7 @@ GUILD_ID = os.getenv("DISCORD_GUILD_ID", "").strip()
 MEMBER_INTENT = os.getenv("ENABLE_MEMBER_INTENT", "false").lower() in {"1", "true", "yes", "on"}
 MESSAGE_CONTENT_INTENT = os.getenv("ENABLE_MESSAGE_CONTENT_INTENT", "false").lower() in {"1", "true", "yes", "on"}
 DB_PATH = Path(os.getenv("DATABASE_PATH", "data/market_central.sqlite3"))
+PANEL_PASSWORD = os.getenv("PANEL_PASSWORD", "").strip()
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(),
                     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
 log = logging.getLogger("market_central")
@@ -338,6 +340,16 @@ async def close_ticket(interaction: discord.Interaction) -> None:
 class MarketCentralClient(discord.Client):
     async def setup_hook(self) -> None:
         init_db()
+        if PANEL_PASSWORD:
+            try:
+                panel_host, panel_port = resolve_panel_binding()
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
+            self._web_panel = start_panel(
+                self, DB_PATH, PANEL_PASSWORD, panel_host, panel_port, MESSAGE_CONTENT_INTENT)
+        else:
+            self._web_panel = None
+            log.warning("Web panel is disabled. Set a strong PANEL_PASSWORD to enable it.")
         await start_marketplace_expiry_task(self, DB_PATH, self._marketplace_update_listing)
         self.add_view(TicketPanelView())
         self.add_view(TicketCloseView())
@@ -354,6 +366,9 @@ class MarketCentralClient(discord.Client):
             log.exception("Command sync failed")
 
     async def close(self) -> None:
+        web_panel = getattr(self, "_web_panel", None)
+        if web_panel is not None:
+            web_panel.stop()
         await stop_marketplace_expiry_task(self)
         await stop_community_features(self)
         await super().close()
@@ -666,6 +681,9 @@ async def on_member_join(member: discord.Member) -> None:
 
 @client.event
 async def on_message(message: discord.Message) -> None:
+    web_panel = getattr(client, "_web_panel", None)
+    if web_panel is not None:
+        web_panel.capture_message(message)
     community_handler = getattr(client, "_community_on_message", None)
     if community_handler is not None:
         await community_handler(message)
