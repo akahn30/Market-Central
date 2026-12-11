@@ -23,7 +23,6 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import discord
-
 from audit_service import (
     LOG_EVENT_TYPES,
     RETENTION_OPTIONS,
