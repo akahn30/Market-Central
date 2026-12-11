@@ -24,6 +24,7 @@ from marketplace import (
     review_seller,
     review_seller_verification,
     search_listings,
+    set_listing_message,
     toggle_favorite,
     update_listing,
 )
@@ -114,6 +115,14 @@ class MarketplaceTests(unittest.TestCase):
         self.assertEqual(expired[0]["status"], "expired")
         self.assertEqual(search_listings(self.db_path, 100), [])
         self.assertEqual(get_listing(self.db_path, 100, listing["listing_id"])["status"], "expired")
+
+    def test_listing_message_link_requires_existing_listing(self) -> None:
+        listing = self.create()
+        self.assertTrue(set_listing_message(self.db_path, 100, listing["listing_id"], 300, 400))
+        linked = get_listing(self.db_path, 100, listing["listing_id"])
+        self.assertEqual(linked["channel_id"], 300)
+        self.assertEqual(linked["message_id"], 400)
+        self.assertFalse(set_listing_message(self.db_path, 100, 999999, 300, 400))
 
     def test_market_stats(self) -> None:
         listing = self.create()

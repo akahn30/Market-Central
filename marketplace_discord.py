@@ -156,9 +156,10 @@ def register_marketplace_commands(
             await interaction.response.send_message("I could not verify my server permissions.", ephemeral=True)
             return
         permissions = channel.permissions_for(bot_member)
-        if not permissions.view_channel or not permissions.send_messages or not permissions.embed_links:
+        if not (permissions.view_channel and permissions.send_messages and permissions.embed_links
+                and permissions.read_message_history):
             await interaction.response.send_message(
-                f"I need View Channel, Send Messages, and Embed Links in {channel.mention} before I can publish listings.",
+                f"I need View Channel, Send Messages, Embed Links, and Read Message History in {channel.mention} before I can publish listings.",
                 ephemeral=True,
             )
             return
@@ -192,7 +193,7 @@ def register_marketplace_commands(
         if interaction.guild is None or not is_manager(interaction):
             await interaction.response.send_message("You need Manage Server to review reports.", ephemeral=True)
             return
-        reports = list_pending_reports(db_path, interaction.guild.id, 10)
+        reports = list_pending_reports(db_path, interaction.guild.id, 6)
         if not reports:
             await interaction.response.send_message("There are no pending marketplace reports.", ephemeral=True)
             return
@@ -201,7 +202,8 @@ def register_marketplace_commands(
             card.add_field(
                 name=f"Report #{report['report_id']} · Listing #{report['listing_id']} · {report['listing_title'][:80]}",
                 value=(f"Reporter: <@{report['reporter_id']}> · Seller: <@{report['seller_id']}>\n"
-                       f"Reason: {report['reason']}\nDetails: {(report['details'] or 'No additional details')[:800]}"),
+                       f"Reason: {str(report['reason'])[:120]}\n"
+                       f"Details: {(report['details'] or 'No additional details')[:320]}"),
                 inline=False,
             )
         await interaction.response.send_message(embed=card, ephemeral=True)
@@ -379,21 +381,40 @@ def register_marketplace_commands(
                 ephemeral=True,
             )
             return
+        await interaction.response.defer(ephemeral=True)
         try:
             validated_image = validate_image_url(image_url)
             listing = create_listing(db_path, interaction.guild.id, interaction.user.id,
                                      title, category, price, description, validated_image, expires_days)
         except (ValueError, PermissionError) as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
+            await interaction.followup.send(str(exc), ephemeral=True)
             return
+        posted = None
         try:
             posted = await channel.send(embed=listing_embed(listing), allowed_mentions=discord.AllowedMentions.none())
-            set_listing_message(db_path, interaction.guild.id, listing["listing_id"], channel.id, posted.id)
-        except discord.HTTPException:
-            delete_listing(db_path, interaction.guild.id, listing["listing_id"], interaction.user.id)
-            await interaction.response.send_message("Discord could not publish the listing. No listing record was left behind.", ephemeral=True)
+            linked = set_listing_message(db_path, interaction.guild.id, listing["listing_id"], channel.id, posted.id)
+            if not linked:
+                raise RuntimeError("Listing message could not be linked to its database record")
+        except Exception:
+            logger.exception("Listing publication failed for listing %s", listing["listing_id"])
+            cleanup_ok = True
+            if posted is not None:
+                try:
+                    await posted.delete()
+                except discord.HTTPException:
+                    cleanup_ok = False
+                    logger.exception("Could not remove orphaned listing message %s", posted.id)
+            try:
+                delete_listing(db_path, interaction.guild.id, listing["listing_id"], interaction.user.id)
+            except Exception:
+                cleanup_ok = False
+                logger.exception("Could not roll back listing record %s", listing["listing_id"])
+            status = ("The listing could not be published and cleanup completed. No active listing remains."
+                      if cleanup_ok else
+                      "The listing publication failed and automatic cleanup was incomplete. Please contact staff so they can reconcile the listing.")
+            await interaction.followup.send(status, ephemeral=True)
             return
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"Your listing **#{listing['listing_id']}** is live in {channel.mention}.", ephemeral=True)
 
     @listing_group.command(name="browse", description="Search active listings with interactive pages.")
@@ -451,15 +472,18 @@ def register_marketplace_commands(
         if interaction.guild is None:
             await interaction.response.send_message("Use this command inside Market Central.", ephemeral=True)
             return
+        await interaction.response.defer(ephemeral=True)
         try:
             listing = update_listing(db_path, interaction.guild.id, listing_id, interaction.user.id,
                                      title=title, category=category, price=price,
                                      description=description, image_url=image_url)
         except (ValueError, PermissionError) as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
+            await interaction.followup.send(str(exc), ephemeral=True)
             return
-        await update_published_listing(interaction.guild, listing)
-        await interaction.response.send_message(f"Listing **#{listing_id}** was updated.", ephemeral=True)
+        published = await update_published_listing(interaction.guild, listing)
+        status = ("The public listing card was updated." if published else
+                  "The listing record changed, but its public card could not be refreshed. Staff should check the marketplace channel.")
+        await interaction.followup.send(f"Listing **#{listing_id}**: {status}", ephemeral=True)
 
     @listing_group.command(name="close", description="Archive your active listing.")
     async def listing_close(interaction: discord.Interaction,
@@ -467,13 +491,16 @@ def register_marketplace_commands(
         if interaction.guild is None:
             await interaction.response.send_message("Use this command inside Market Central.", ephemeral=True)
             return
+        await interaction.response.defer(ephemeral=True)
         try:
             listing = close_listing(db_path, interaction.guild.id, listing_id, interaction.user.id)
         except (ValueError, PermissionError) as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
+            await interaction.followup.send(str(exc), ephemeral=True)
             return
-        await update_published_listing(interaction.guild, listing)
-        await interaction.response.send_message(f"Listing **#{listing_id}** was archived.", ephemeral=True)
+        published = await update_published_listing(interaction.guild, listing)
+        status = ("The public listing card was archived." if published else
+                  "The listing was archived in the database, but its public card could not be refreshed. Staff should check the marketplace channel.")
+        await interaction.followup.send(f"Listing **#{listing_id}**: {status}", ephemeral=True)
 
     @listing_group.command(name="mark-sold", description="Request buyer confirmation that a sale was completed.")
     async def listing_mark_sold(interaction: discord.Interaction,
@@ -482,15 +509,17 @@ def register_marketplace_commands(
         if interaction.guild is None:
             await interaction.response.send_message("Use this command inside Market Central.", ephemeral=True)
             return
+        await interaction.response.defer(ephemeral=True)
         try:
             listing = mark_listing_pending_sale(db_path, interaction.guild.id, listing_id,
                                                 interaction.user.id, buyer.id)
         except (ValueError, PermissionError) as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
+            await interaction.followup.send(str(exc), ephemeral=True)
             return
-        await update_published_listing(interaction.guild, listing)
-        await interaction.response.send_message(
-            f"Listing **#{listing_id}** is pending confirmation from {buyer.mention}. The sale will only count as completed after that buyer confirms it.",
+        published = await update_published_listing(interaction.guild, listing)
+        card_note = "" if published else " (The public card needs a staff refresh.)"
+        await interaction.followup.send(
+            f"Listing **#{listing_id}** is pending confirmation from {buyer.mention}. The sale will only count as completed after that buyer confirms it.{card_note}",
             allowed_mentions=discord.AllowedMentions.none(), ephemeral=True,
         )
 
@@ -500,14 +529,16 @@ def register_marketplace_commands(
         if interaction.guild is None:
             await interaction.response.send_message("Use this command inside Market Central.", ephemeral=True)
             return
+        await interaction.response.defer(ephemeral=True)
         try:
             listing = confirm_listing_sale(db_path, interaction.guild.id, listing_id, interaction.user.id)
         except (ValueError, PermissionError) as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
+            await interaction.followup.send(str(exc), ephemeral=True)
             return
-        await update_published_listing(interaction.guild, listing)
-        await interaction.response.send_message(
-            f"Sale for listing **#{listing_id}** confirmed. You can now leave a seller review with `/seller review`.",
+        published = await update_published_listing(interaction.guild, listing)
+        card_note = "" if published else " The public listing card may need a staff refresh."
+        await interaction.followup.send(
+            f"Sale for listing **#{listing_id}** confirmed. You can now leave a seller review with `/seller review`.{card_note}",
             ephemeral=True,
         )
 

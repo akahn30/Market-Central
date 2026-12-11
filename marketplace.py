@@ -367,13 +367,14 @@ def update_listing(db_path: str | Path, guild_id: int, listing_id: int,
 
 
 def set_listing_message(db_path: str | Path, guild_id: int, listing_id: int,
-                        channel_id: int, message_id: int) -> None:
+                        channel_id: int, message_id: int) -> bool:
     with _connection(db_path) as conn:
-        conn.execute(
+        cursor = conn.execute(
             "UPDATE market_listings SET channel_id=?,message_id=?,updated_at=? "
             "WHERE guild_id=? AND listing_id=?",
             (channel_id, message_id, _now(), guild_id, listing_id),
         )
+        return cursor.rowcount == 1
 
 
 def delete_listing(db_path: str | Path, guild_id: int, listing_id: int, actor_id: int) -> None:
