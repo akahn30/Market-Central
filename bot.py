@@ -1,92 +1,642 @@
-"""Minimal Market Central Discord bot starter."""
-
+"""Market Central Discord community bot: tickets, welcomes and branded integrations."""
 from __future__ import annotations
-
-import logging
-import os
-
+import io, logging, os, re, sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from typing import Any
 import discord
 from discord import app_commands
 from dotenv import load_dotenv
 
 load_dotenv()
-
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-)
-logger = logging.getLogger("market_central")
-
+BRAND = os.getenv("BRAND_NAME", "Market Central").strip() or "Market Central"
 TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
-GUILD_ID_RAW = os.getenv("DISCORD_GUILD_ID", "").strip()
+GUILD_ID = os.getenv("DISCORD_GUILD_ID", "").strip()
+MEMBER_INTENT = os.getenv("ENABLE_MEMBER_INTENT", "false").lower() in {"1", "true", "yes", "on"}
+DB_PATH = Path(os.getenv("DATABASE_PATH", "data/market_central.sqlite3"))
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(),
+                    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
+log = logging.getLogger("market_central")
+PURPLE = discord.Color.from_rgb(116, 92, 245)
+GREEN = discord.Color.from_rgb(74, 190, 139)
+RED = discord.Color.from_rgb(225, 78, 91)
+DEFAULT_WELCOME = "Welcome {mention} to **{server}**! Check out the channels and introduce yourself."
+
+
+@contextmanager
+def db() -> Any:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    with db() as conn:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS guild_config(
+                guild_id INTEGER PRIMARY KEY, welcome_channel_id INTEGER, welcome_message TEXT,
+                panel_channel_id INTEGER, panel_message_id INTEGER, ticket_category_id INTEGER,
+                ticket_log_channel_id INTEGER, staff_role_id INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS tickets(
+                ticket_id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL UNIQUE, opener_id INTEGER NOT NULL, subject TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL, closed_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS tickets_open_idx ON tickets(guild_id, opener_id, status);
+        """)
+
+
+def get_config(guild_id: int) -> dict[str, Any]:
+    with db() as conn:
+        row = conn.execute("SELECT * FROM guild_config WHERE guild_id=?", (guild_id,)).fetchone()
+    return dict(row) if row else {"guild_id": guild_id}
+
+
+def save_config(guild_id: int, **values: Any) -> None:
+    allowed = {"welcome_channel_id", "welcome_message", "panel_channel_id", "panel_message_id",
+               "ticket_category_id", "ticket_log_channel_id", "staff_role_id"}
+    values = {k: v for k, v in values.items() if k in allowed}
+    if not values:
+        return
+    with db() as conn:
+        conn.execute("INSERT OR IGNORE INTO guild_config(guild_id) VALUES(?)", (guild_id,))
+        sql = ", ".join(f"{key}=?" for key in values)
+        conn.execute(f"UPDATE guild_config SET {sql} WHERE guild_id=?", (*values.values(), guild_id))
+
+
+def find_ticket(channel_id: int) -> dict[str, Any] | None:
+    with db() as conn:
+        row = conn.execute("SELECT * FROM tickets WHERE channel_id=?", (channel_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def find_open_ticket(guild_id: int, user_id: int) -> dict[str, Any] | None:
+    with db() as conn:
+        row = conn.execute(
+            "SELECT * FROM tickets WHERE guild_id=? AND opener_id=? AND status='open' ORDER BY ticket_id DESC LIMIT 1",
+            (guild_id, user_id),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def make_embed(title: str, description: str = "", color: discord.Color = PURPLE) -> discord.Embed:
+    card = discord.Embed(title=title[:256], description=description, color=color)
+    card.set_footer(text=BRAND)
+    return card
+
+
+def staff_can_manage(member: discord.Member, settings: dict[str, Any]) -> bool:
+    role_id = settings.get("staff_role_id")
+    return (member.guild_permissions.administrator or member.guild_permissions.manage_channels
+            or bool(role_id and any(role.id == role_id for role in member.roles)))
+
+
+class TicketPanelView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Open a ticket", style=discord.ButtonStyle.primary, emoji="🎫",
+                       custom_id="marketcentral:ticket:open")
+    async def open_ticket_button(self, interaction: discord.Interaction,
+                                 button: discord.ui.Button[Any]) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this panel inside the server.", ephemeral=True)
+        else:
+            await interaction.response.send_modal(TicketModal())
+
+
+class TicketCloseView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Close ticket", style=discord.ButtonStyle.danger, emoji="🔒",
+                       custom_id="marketcentral:ticket:close")
+    async def close_ticket_button(self, interaction: discord.Interaction,
+                                  button: discord.ui.Button[Any]) -> None:
+        await close_ticket(interaction)
+
+
+class TicketModal(discord.ui.Modal, title="Open a support ticket"):
+    subject = discord.ui.TextInput(label="What do you need help with?", max_length=100,
+                                   placeholder="Short subject")
+    details = discord.ui.TextInput(label="Details", style=discord.TextStyle.paragraph,
+                                   max_length=1500, placeholder="Explain what you need help with.")
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            channel = await create_ticket(interaction, str(self.subject), str(self.details))
+        except RuntimeError as exc:
+            await interaction.followup.send(str(exc), ephemeral=True)
+        except discord.Forbidden:
+            await interaction.followup.send(
+                "I need Manage Channels, View Channel, Send Messages and Embed Links to create tickets.",
+                ephemeral=True)
+        except discord.HTTPException:
+            log.exception("Ticket creation failed")
+            await interaction.followup.send("Discord could not create the ticket. Try again.", ephemeral=True)
+        else:
+            await interaction.followup.send(f"Your private ticket is ready: {channel.mention}", ephemeral=True)
+
+
+async def setup_ticket_channels(
+    guild: discord.Guild,
+    panel_channel: discord.TextChannel | None = None,
+    log_channel: discord.TextChannel | None = None,
+    staff_role: discord.Role | None = None,
+) -> tuple[discord.TextChannel, discord.CategoryChannel, discord.TextChannel]:
+    settings = get_config(guild.id)
+    category = guild.get_channel(settings.get("ticket_category_id") or 0)
+    if not isinstance(category, discord.CategoryChannel):
+        category = discord.utils.get(guild.categories, name="SUPPORT")
+    if not isinstance(category, discord.CategoryChannel):
+        category_overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False)}
+        if guild.me:
+            category_overwrites[guild.me] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True,
+                manage_channels=True, attach_files=True)
+        if staff_role:
+            category_overwrites[staff_role] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
+        category = await guild.create_category("SUPPORT", overwrites=category_overwrites)
+
+    if panel_channel is None:
+        panel_channel = guild.get_channel(settings.get("panel_channel_id") or 0)
+    if not isinstance(panel_channel, discord.TextChannel):
+        panel_channel = discord.utils.get(guild.text_channels, name="open-a-ticket")
+    if not isinstance(panel_channel, discord.TextChannel):
+        panel_channel = await guild.create_text_channel(
+            "open-a-ticket", topic=f"Open a private support ticket with {BRAND}.")
+
+    if log_channel is None:
+        log_channel = guild.get_channel(settings.get("ticket_log_channel_id") or 0)
+    if not isinstance(log_channel, discord.TextChannel):
+        log_channel = discord.utils.get(guild.text_channels, name="ticket-logs")
+    if not isinstance(log_channel, discord.TextChannel):
+        log_channel = await guild.create_text_channel(
+            "ticket-logs", category=category, topic="Private ticket transcripts and closure logs.")
+
+    # Ticket logs are private even when an existing channel is reused.
+    effective_staff = staff_role
+    if effective_staff is None and settings.get("staff_role_id"):
+        effective_staff = guild.get_role(settings["staff_role_id"])
+    log_overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False)}
+    if guild.me:
+        log_overwrites[guild.me] = discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
+    if effective_staff:
+        log_overwrites[effective_staff] = discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
+        await category.set_permissions(
+            effective_staff, view_channel=True, send_messages=True,
+            read_message_history=True, attach_files=True)
+    await log_channel.edit(category=category, overwrites=log_overwrites,
+                           topic="Private ticket transcripts and closure logs.")
+
+    save_config(guild.id, panel_channel_id=panel_channel.id, ticket_category_id=category.id,
+                ticket_log_channel_id=log_channel.id,
+                staff_role_id=effective_staff.id if effective_staff else None)
+    panel = make_embed(
+        f"{BRAND} Support",
+        "Need help? Press **Open a ticket** below to create a private channel with the support team.\n\n"
+        "Please open one ticket per issue and include enough detail for the team to help.")
+    panel.add_field(name="Private", value="Only you and the support team can view your ticket.", inline=True)
+    panel.add_field(name="Simple", value="Tell us what you need and follow up in your ticket.", inline=True)
+    if client.user:
+        panel.set_thumbnail(url=client.user.display_avatar.url)
+    message_id = settings.get("panel_message_id")
+    if message_id:
+        try:
+            old_message = await panel_channel.fetch_message(message_id)
+            await old_message.edit(embed=panel, view=TicketPanelView())
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            message_id = None
+    if not message_id:
+        posted = await panel_channel.send(embed=panel, view=TicketPanelView())
+        message_id = posted.id
+    save_config(guild.id, panel_message_id=message_id)
+    return panel_channel, category, log_channel
+
+
+async def create_ticket(interaction: discord.Interaction, subject: str, details: str) -> discord.TextChannel:
+    guild, member = interaction.guild, interaction.user
+    if guild is None or not isinstance(member, discord.Member):
+        raise RuntimeError("Tickets must be opened inside the server.")
+    existing = find_open_ticket(guild.id, member.id)
+    if existing:
+        old = guild.get_channel(existing["channel_id"])
+        if isinstance(old, discord.TextChannel):
+            raise RuntimeError(f"You already have an open ticket: {old.mention}")
+    settings = get_config(guild.id)
+    category = guild.get_channel(settings.get("ticket_category_id") or 0)
+    if not isinstance(category, discord.CategoryChannel):
+        _, category, _ = await setup_ticket_channels(guild)
+    overwrites: dict[Any, discord.PermissionOverwrite] = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        member: discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                            read_message_history=True, attach_files=True, embed_links=True),
+    }
+    if guild.me:
+        overwrites[guild.me] = discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, read_message_history=True,
+            manage_channels=True, attach_files=True, embed_links=True)
+    staff_role = guild.get_role(settings["staff_role_id"]) if settings.get("staff_role_id") else None
+    if staff_role:
+        overwrites[staff_role] = discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
+    slug = re.sub(r"[^a-z0-9-]+", "-", member.display_name.lower()).strip("-")[:20] or "member"
+    channel = await guild.create_text_channel(
+        f"ticket-{slug}", category=category, overwrites=overwrites,
+        topic=f"Market Central ticket | opener_id={member.id}",
+        reason=f"Support ticket opened by {member}")
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO tickets(guild_id,channel_id,opener_id,subject,created_at) VALUES(?,?,?,?,?)",
+            (guild.id, channel.id, member.id, subject[:100], datetime.now(timezone.utc).isoformat()))
+    content = f"{staff_role.mention} {member.mention}" if staff_role else member.mention
+    card = make_embed(f"Ticket: {subject}", details, GREEN)
+    card.add_field(name="Opened by", value=member.mention, inline=True)
+    card.add_field(name="Close when resolved", value="Use the Close ticket button below.", inline=True)
+    await channel.send(
+        content=content, embed=card, view=TicketCloseView(),
+        allowed_mentions=discord.AllowedMentions(users=[member], roles=[staff_role] if staff_role else []))
+    return channel
+
+
+async def close_ticket(interaction: discord.Interaction) -> None:
+    channel, guild, user = interaction.channel, interaction.guild, interaction.user
+    if not isinstance(channel, discord.TextChannel) or guild is None or not isinstance(user, discord.Member):
+        await interaction.response.send_message("Use this inside a ticket channel.", ephemeral=True)
+        return
+    ticket = find_ticket(channel.id)
+    if not ticket or ticket["status"] != "open":
+        await interaction.response.send_message("This channel is not an open ticket.", ephemeral=True)
+        return
+    settings = get_config(guild.id)
+    if user.id != ticket["opener_id"] and not staff_can_manage(user, settings):
+        await interaction.response.send_message(
+            "Only the ticket opener or support staff can close this ticket.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    rows = []
+    async for message in channel.history(limit=500, oldest_first=True):
+        body = message.clean_content
+        if message.attachments:
+            body += " " + " ".join(item.url for item in message.attachments)
+        rows.append(f"[{message.created_at.strftime('%Y-%m-%d %H:%M UTC')}] "
+                    f"{message.author} ({message.author.id}): {body}")
+    upload = discord.File(
+        io.BytesIO(("\n".join(rows) or "No messages recorded.").encode("utf-8", errors="replace")),
+        filename=f"ticket-{ticket['ticket_id']}-transcript.txt")
+    logs = guild.get_channel(settings.get("ticket_log_channel_id") or 0)
+    transcript_sent = False
+    if isinstance(logs, discord.TextChannel):
+        log_card = make_embed(
+            "Ticket closed",
+            f"**Channel:** {channel.mention}\n**Opened by:** <@{ticket['opener_id']}>\n"
+            f"**Closed by:** {user.mention}\n**Subject:** {ticket['subject']}", RED)
+        try:
+            await logs.send(embed=log_card, file=upload)
+            transcript_sent = True
+        except discord.HTTPException:
+            log.exception("Ticket transcript upload failed")
+    with db() as conn:
+        conn.execute("UPDATE tickets SET status='closed', closed_at=? WHERE channel_id=?",
+                     (datetime.now(timezone.utc).isoformat(), channel.id))
+    opener = guild.get_member(ticket["opener_id"])
+    if opener:
+        await channel.set_permissions(opener, view_channel=True, send_messages=False,
+                                      read_message_history=True, attach_files=False)
+    try:
+        await channel.edit(name=f"closed-{channel.name}"[:100],
+                           topic=f"Closed ticket | opener_id={ticket['opener_id']}")
+    except discord.HTTPException:
+        log.exception("Could not rename closed ticket")
+    if interaction.message:
+        try:
+            await interaction.message.edit(view=None)
+        except discord.HTTPException:
+            pass
+    status = "Transcript sent to the private staff log." if transcript_sent else "Ticket closed, but the transcript could not be sent. Check bot access to the log channel."
+    await interaction.followup.send(status, ephemeral=True)
+
+
+class MarketCentralClient(discord.Client):
+    async def setup_hook(self) -> None:
+        init_db()
+        self.add_view(TicketPanelView())
+        self.add_view(TicketCloseView())
+        try:
+            if GUILD_ID:
+                target = discord.Object(id=int(GUILD_ID))
+                tree.copy_global_to(guild=target)
+                synced = await tree.sync(guild=target)
+                log.info("Synced %d commands to test server %s.", len(synced), GUILD_ID)
+            else:
+                synced = await tree.sync()
+                log.info("Synced %d global commands.", len(synced))
+        except (ValueError, discord.DiscordException):
+            log.exception("Command sync failed")
+
+    async def on_ready(self) -> None:
+        if self.user:
+            log.info("Logged in as %s (%s).", self.user, self.user.id)
+
 
 intents = discord.Intents.default()
-client = discord.Client(intents=intents)
+intents.members = MEMBER_INTENT
+client = MarketCentralClient(intents=intents)
 tree = app_commands.CommandTree(client)
 
 
-@tree.command(name="ping", description="Check whether Market Central is responding.")
-async def ping(interaction: discord.Interaction) -> None:
-    """Return the bot's current gateway latency."""
-    latency_ms = round(client.latency * 1000)
+@tree.command(name="setup", description="Set up welcome messages and private support tickets.")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.describe(staff_role="Optional role allowed to view private tickets and transcripts.")
+async def server_setup(interaction: discord.Interaction, staff_role: discord.Role | None = None) -> None:
+    if interaction.guild is None:
+        await interaction.response.send_message("Run this in a server.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    guild = interaction.guild
+    try:
+        welcome_channel = discord.utils.get(guild.text_channels, name="welcome")
+        if welcome_channel is None:
+            welcome_channel = await guild.create_text_channel(
+                "welcome", topic=f"Welcome channel for {BRAND}.")
+        save_config(guild.id, welcome_channel_id=welcome_channel.id, welcome_message=DEFAULT_WELCOME)
+        panel, category, logs = await setup_ticket_channels(guild, staff_role=staff_role)
+    except discord.Forbidden:
+        await interaction.followup.send(
+            "I need Manage Channels, View Channel, Send Messages, Embed Links, Attach Files and Read Message History.",
+            ephemeral=True)
+        return
+    except discord.HTTPException:
+        log.exception("Server setup failed for guild %s", guild.id)
+        await interaction.followup.send(
+            "Discord could not finish setup. Check the bot role permissions and retry.", ephemeral=True)
+        return
+    await interaction.followup.send(
+        embed=make_embed(
+            f"{BRAND} setup complete",
+            f"Welcome: {welcome_channel.mention}\nTicket panel: {panel.mention}\n"
+            f"Private support category: **{category.name}**\nTicket transcript logs: {logs.mention}\n\n"
+            "Automatic join welcomes need Server Members Intent enabled in the Developer Portal.",
+            GREEN),
+        ephemeral=True)
+
+
+welcome = app_commands.Group(name="welcome", description="Configure welcome messages.")
+
+
+@welcome.command(name="setup", description="Choose the welcome channel and message.")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.describe(channel="Channel for welcome messages.",
+                       message="Optional text. Placeholders: {mention}, {server}, {member_count}.")
+async def welcome_setup(interaction: discord.Interaction, channel: discord.TextChannel,
+                        message: str | None = None) -> None:
+    if interaction.guild is None:
+        await interaction.response.send_message("Run this in a server.", ephemeral=True)
+        return
+    save_config(interaction.guild.id, welcome_channel_id=channel.id,
+                welcome_message=(message or DEFAULT_WELCOME)[:1800])
     await interaction.response.send_message(
-        f"🏓 Pong! Market Central is responding. Gateway latency: {latency_ms} ms.",
-        ephemeral=True,
-    )
+        f"Welcome messages are configured for {channel.mention}.", ephemeral=True)
 
 
-@tree.command(name="about", description="Show information about Market Central.")
-async def about(interaction: discord.Interaction) -> None:
-    """Display a short introduction to the bot."""
-    embed = discord.Embed(
-        title="Market Central",
-        description=(
-            "The Market Central Discord bot is online. "
-            "More community features will be added as they are implemented and tested."
-        ),
-        color=discord.Color.blurple(),
-    )
-    embed.set_footer(text="Market Central")
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+@welcome.command(name="test", description="Send a welcome preview.")
+@app_commands.default_permissions(manage_guild=True)
+async def welcome_test(interaction: discord.Interaction) -> None:
+    if interaction.guild is None:
+        await interaction.response.send_message("Run this in a server.", ephemeral=True)
+        return
+    settings = get_config(interaction.guild.id)
+    channel = interaction.guild.get_channel(settings.get("welcome_channel_id") or 0)
+    if not isinstance(channel, discord.TextChannel):
+        await interaction.response.send_message("Run /setup or /welcome setup first.", ephemeral=True)
+        return
+    text = settings.get("welcome_message") or DEFAULT_WELCOME
+    text = text.replace("{mention}", interaction.user.mention).replace("{server}", interaction.guild.name)
+    text = text.replace("{member_count}", str(interaction.guild.member_count or ""))
+    card = make_embed(f"Welcome to {interaction.guild.name}!", text)
+    if isinstance(interaction.user, discord.Member):
+        card.set_thumbnail(url=interaction.user.display_avatar.url)
+    await channel.send(embed=card, allowed_mentions=discord.AllowedMentions.none())
+    await interaction.response.send_message(f"Preview sent to {channel.mention}.", ephemeral=True)
+
+
+@welcome.command(name="disable", description="Disable automatic welcome messages.")
+@app_commands.default_permissions(manage_guild=True)
+async def welcome_disable(interaction: discord.Interaction) -> None:
+    if interaction.guild is None:
+        await interaction.response.send_message("Run this in a server.", ephemeral=True)
+        return
+    save_config(interaction.guild.id, welcome_channel_id=None)
+    await interaction.response.send_message("Automatic welcome messages are disabled.", ephemeral=True)
+
+
+tree.add_command(welcome)
+
+tickets = app_commands.Group(name="tickets", description="Manage support tickets.")
+
+
+@tickets.command(name="setup", description="Create or refresh the ticket panel.")
+@app_commands.default_permissions(manage_channels=True)
+@app_commands.describe(panel_channel="Optional public panel channel.",
+                       log_channel="Optional private transcript channel.",
+                       staff_role="Role with access to private tickets.")
+async def tickets_setup(interaction: discord.Interaction,
+                        panel_channel: discord.TextChannel | None = None,
+                        log_channel: discord.TextChannel | None = None,
+                        staff_role: discord.Role | None = None) -> None:
+    if interaction.guild is None:
+        await interaction.response.send_message("Run this in a server.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        panel, category, logs = await setup_ticket_channels(
+            interaction.guild, panel_channel, log_channel, staff_role)
+    except discord.Forbidden:
+        await interaction.followup.send(
+            "I need Manage Channels, View Channel, Send Messages and Embed Links.", ephemeral=True)
+        return
+    except discord.HTTPException:
+        log.exception("Ticket setup failed")
+        await interaction.followup.send("Discord could not finish ticket setup.", ephemeral=True)
+        return
+    await interaction.followup.send(
+        embed=make_embed("Tickets are ready",
+                         f"Panel: {panel.mention}\nPrivate category: {category.name}\nLogs: {logs.mention}",
+                         GREEN),
+        ephemeral=True)
+
+
+@tickets.command(name="close", description="Close the current support ticket.")
+async def tickets_close(interaction: discord.Interaction) -> None:
+    await close_ticket(interaction)
+
+
+tree.add_command(tickets)
+
+webhooks = app_commands.Group(name="webhooks", description="Create Market Central-branded webhooks.")
+
+
+@webhooks.command(name="create", description="Create and test a branded webhook in a channel.")
+@app_commands.default_permissions(manage_webhooks=True)
+async def webhook_create(interaction: discord.Interaction, channel: discord.TextChannel) -> None:
+    if interaction.guild is None:
+        await interaction.response.send_message("Run this in a server.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        avatar = await client.user.display_avatar.read() if client.user else None
+        hook = await channel.create_webhook(name=f"{BRAND} | Integrations", avatar=avatar)
+        await hook.send(
+            embed=make_embed("Webhook connected", f"This channel is connected to **{BRAND}**.", GREEN),
+            username=BRAND,
+            avatar_url=client.user.display_avatar.url if client.user else None,
+            allowed_mentions=discord.AllowedMentions.none())
+    except discord.Forbidden:
+        await interaction.followup.send(
+            "I need Manage Webhooks and permission to send messages in that channel.", ephemeral=True)
+        return
+    except discord.HTTPException:
+        log.exception("Webhook creation or test failed")
+        await interaction.followup.send("Discord could not create or test the webhook.", ephemeral=True)
+        return
+    await interaction.followup.send(
+        embed=make_embed(
+            "Branded webhook ready",
+            f"Created and tested in {channel.mention}.\n\nWebhook URL:\n{hook.url}\n\n"
+            "Keep this URL private. Anyone who has it can post to the channel. The bot does not store it.",
+            GREEN),
+        ephemeral=True)
+
+
+tree.add_command(webhooks)
+
+
+@tree.command(name="announce", description="Post a branded announcement embed.")
+@app_commands.default_permissions(manage_guild=True)
+async def announce(interaction: discord.Interaction, channel: discord.TextChannel,
+                   title: app_commands.Range[str, 1, 200],
+                   message: app_commands.Range[str, 1, 3500]) -> None:
+    try:
+        card = make_embed(str(title), str(message))
+        card.timestamp = datetime.now(timezone.utc)
+        await channel.send(embed=card, allowed_mentions=discord.AllowedMentions.none())
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "I cannot post there. Check View Channel, Send Messages and Embed Links.", ephemeral=True)
+        return
+    except discord.HTTPException:
+        log.exception("Announcement failed")
+        await interaction.response.send_message("Discord could not post the announcement.", ephemeral=True)
+        return
+    await interaction.response.send_message(f"Announcement posted in {channel.mention}.", ephemeral=True)
+
+
+moderation = app_commands.Group(name="moderation", description="Basic server moderation.")
+
+
+@moderation.command(name="purge", description="Delete recent messages in this channel.")
+@app_commands.default_permissions(manage_messages=True)
+async def purge(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 100]) -> None:
+    if not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message("Use this in a text channel.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        deleted = await interaction.channel.purge(
+            limit=int(amount), check=lambda message: not message.pinned,
+            reason=f"Cleanup by {interaction.user}")
+    except discord.Forbidden:
+        await interaction.followup.send(
+            "I need Manage Messages and Read Message History.", ephemeral=True)
+        return
+    except discord.HTTPException:
+        log.exception("Purge failed")
+        await interaction.followup.send("Discord could not complete the cleanup.", ephemeral=True)
+        return
+    await interaction.followup.send(
+        f"Removed {len(deleted)} message(s). Pinned messages were kept.", ephemeral=True)
+
+
+@moderation.command(name="timeout", description="Temporarily timeout a server member.")
+@app_commands.default_permissions(moderate_members=True)
+async def timeout(interaction: discord.Interaction, member: discord.Member,
+                  minutes: app_commands.Range[int, 1, 40320],
+                  reason: app_commands.Range[str, 1, 400] = "No reason provided") -> None:
+    actor = interaction.user
+    if not isinstance(actor, discord.Member) or not actor.guild_permissions.moderate_members:
+        await interaction.response.send_message("You need Moderate Members permission.", ephemeral=True)
+        return
+    if member.id == actor.id or (interaction.guild and member.id == interaction.guild.owner_id):
+        await interaction.response.send_message(
+            "You cannot timeout yourself or the server owner.", ephemeral=True)
+        return
+    if interaction.guild and interaction.guild.me and member.top_role >= interaction.guild.me.top_role:
+        await interaction.response.send_message(
+            "My highest role must be above the target member's highest role.", ephemeral=True)
+        return
+    try:
+        await member.timeout(timedelta(minutes=int(minutes)), reason=str(reason))
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "I need Moderate Members permission and a role above the target member.", ephemeral=True)
+        return
+    except discord.HTTPException:
+        log.exception("Timeout failed")
+        await interaction.response.send_message("Discord could not apply that timeout.", ephemeral=True)
+        return
+    await interaction.response.send_message(
+        embed=make_embed("Member timed out",
+                         f"Member: {member.mention}\nDuration: {minutes} minutes\nReason: {reason}", RED),
+        ephemeral=True)
+
+
+tree.add_command(moderation)
 
 
 @client.event
-async def on_ready() -> None:
-    """Register application commands and report the connected bot."""
-    if client.user is None:
-        logger.warning("Connected without a resolved bot user.")
+async def on_member_join(member: discord.Member) -> None:
+    if not MEMBER_INTENT:
         return
-
+    settings = get_config(member.guild.id)
+    channel = member.guild.get_channel(settings.get("welcome_channel_id") or 0)
+    if not isinstance(channel, discord.TextChannel):
+        return
+    text = settings.get("welcome_message") or DEFAULT_WELCOME
+    text = text.replace("{mention}", member.mention).replace("{server}", member.guild.name)
+    text = text.replace("{member_count}", str(member.guild.member_count or ""))
+    card = make_embed(f"Welcome to {member.guild.name}!", text, GREEN)
+    card.set_thumbnail(url=member.display_avatar.url)
     try:
-        if GUILD_ID_RAW:
-            guild = discord.Object(id=int(GUILD_ID_RAW))
-            tree.copy_global_to(guild=guild)
-            synced = await tree.sync(guild=guild)
-            logger.info("Synced %d command(s) to development guild %s.", len(synced), GUILD_ID_RAW)
-        else:
-            synced = await tree.sync()
-            logger.info("Synced %d global command(s).", len(synced))
-    except ValueError:
-        logger.exception("DISCORD_GUILD_ID must be a numeric Discord server ID.")
-    except discord.DiscordException:
-        logger.exception("Could not sync application commands.")
-
-    logger.info("Logged in as %s (ID: %s).", client.user, client.user.id)
+        await channel.send(embed=card, allowed_mentions=discord.AllowedMentions(users=[member]))
+    except discord.HTTPException:
+        log.exception("Welcome message failed for member %s", member.id)
 
 
 def main() -> None:
-    """Validate configuration and start the Discord gateway client."""
     if not TOKEN or TOKEN == "replace_with_your_bot_token":
-        raise SystemExit(
-            "DISCORD_BOT_TOKEN is missing. Copy .env.example to .env and add your bot token."
-        )
-
-    try:
-        if GUILD_ID_RAW:
-            int(GUILD_ID_RAW)
-    except ValueError as exc:
-        raise SystemExit("DISCORD_GUILD_ID must be a numeric Discord server ID.") from exc
-
+        raise SystemExit("DISCORD_BOT_TOKEN is missing.")
+    if GUILD_ID:
+        try:
+            int(GUILD_ID)
+        except ValueError as exc:
+            raise SystemExit("DISCORD_GUILD_ID must be numeric.") from exc
+    if MEMBER_INTENT:
+        log.info("Member join welcome listener enabled. Ensure Server Members Intent is enabled in the Developer Portal.")
+    else:
+        log.warning("Join welcomes are off until ENABLE_MEMBER_INTENT=true and Server Members Intent is enabled.")
+    init_db()
     client.run(TOKEN, log_handler=None)
 
 

@@ -1,64 +1,45 @@
 # Setup
 
-## 1. Create the Discord application
+## Discord application
 
-1. Open the [Discord Developer Portal](https://discord.com/developers/applications).
-2. Select the Market Central application.
-3. Open **Bot** and create or reset the bot token if needed.
-4. Copy the token into your local `.env` file. Never paste it into GitHub, chat, screenshots, or source code.
-5. Under **Installation**, configure the install contexts and scopes required by the features you actually plan to use.
+1. Open the Discord Developer Portal and select Market Central.
+2. Keep the bot token private.
+3. Under Installation, configure Guild Install and include bot plus applications.commands scopes.
+4. Do not enable Server Members Intent until you are ready to turn on automatic welcome messages.
 
-For this starter, the bot uses Discord's default gateway intents and application commands. It does not need the privileged Message Content, Members, or Presence intents.
+## Bot permissions
 
-## 2. Install locally
+Do not grant Administrator. The bot needs Manage Channels, View Channels, Send Messages, Embed Links, Read Message History, Attach Files, Manage Webhooks, Manage Messages and Moderate Members. The bot's highest role must be above any member it will timeout. The optional support role needs no administrator permissions.
 
-Install Python 3.12, clone this repository, and run:
+## Local setup
 
-```powershell
-git clone https://github.com/akahn30/Market-Central.git
-cd Market-Central
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-Copy-Item .env.example .env
-```
+Use Python 3.12:
 
-Edit `.env` and replace the sample token:
+    py -3.12 -m venv .venv
+    .\.venv\Scripts\Activate.ps1
+    python -m pip install -r requirements.txt
+    Copy-Item .env.example .env
+    python bot.py
 
-```dotenv
-DISCORD_BOT_TOKEN=your_real_bot_token
-DISCORD_GUILD_ID=your_test_server_id
-```
+Set DISCORD_BOT_TOKEN in .env. Never commit .env.
 
-The guild ID is optional. Set it while developing so slash commands are registered to one test server. Leave it blank to register commands globally.
+## Railway
 
-## 3. Invite the bot
+The worker starts with python bot.py. DISCORD_BOT_TOKEN is stored as a Railway secret. DATABASE_PATH must be /app/data/market_central.sqlite3 and the persistent volume is mounted at /app/data. Do not detach or delete that volume unless you intend to remove ticket and configuration data.
 
-In the Developer Portal, open **Installation** and create an install link with the scopes and permissions needed for the current features:
+## Server setup
 
-- Scope: `bot`
-- Scope: `applications.commands`
-- Bot permissions: no additional permissions are needed for the starter's `/ping` and `/about` commands.
+Invite Market Central with the permissions listed above. Run /setup in the target server. The bot creates #welcome, #open-a-ticket, a private SUPPORT category and #ticket-logs. You can optionally select a staff role that should see tickets and logs. Use /tickets setup later to refresh or move the panel.
 
-Do not grant Administrator as a shortcut. Add only the permissions required by a specific, implemented feature.
+## Automatic welcome-on-join
 
-## 4. Run and test
+1. Open the Discord Developer Portal, select the bot, then open Bot.
+2. Under Privileged Gateway Intents, enable Server Members Intent and save.
+3. Set ENABLE_MEMBER_INTENT=true in Railway Variables.
+4. Redeploy the Market Central worker.
 
-```powershell
-python bot.py
-```
+The bot leaves this intent off by default. Tickets, webhooks, announcements and moderation do not require it.
 
-In the test server, run `/ping` and `/about`. Confirm the bot is online and commands respond.
+## Verify
 
-## 5. Deployment
-
-For a hosted deployment, add `DISCORD_BOT_TOKEN` as a secret or environment variable in the hosting provider. Add `DISCORD_GUILD_ID` only if guild-scoped command sync is intended. Do not upload your local `.env` file.
-
-Use a process manager or the provider's worker/service process configuration to keep the bot running. Review logs for startup errors, command-sync errors, and gateway disconnects.
-
-## Troubleshooting
-
-- **Login failed:** verify the token in the Developer Portal and replace it if it was reset.
-- **Commands do not appear:** check the install scopes, server installation, and `DISCORD_GUILD_ID`. Global command registration can take time to propagate.
-- **Missing permissions:** grant only the specific permission required by the command.
-- **Intent errors:** this starter does not enable privileged intents. Only enable one in the Developer Portal and code if a future feature truly requires it.
+Test /ping, run /setup, run /welcome test, open and close a test ticket, confirm a transcript appears in the private ticket-logs channel, and run /webhooks create in a test channel.
