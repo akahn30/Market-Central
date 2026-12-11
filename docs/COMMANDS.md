@@ -1,58 +1,56 @@
-# Commands
+# Market Central commands
 
-## Health and information
+## Core, welcome and support
+- `/ping`, `/about` - Health and bot information.
+- `/setup [staff_role]` - Create or refresh the welcome channel and ticket system.
+- `/welcome setup channel [message]`, `/welcome test`, `/welcome disable` - Configure and preview welcome cards.
+- `/tickets setup [panel_channel] [log_channel] [staff_role]` - Create or refresh the private ticket panel and transcript channel.
+- `/tickets close` - Close the current ticket and send its transcript to private logs.
 
-- `/ping` - Check bot latency and responsiveness.
-- `/about` - Show bot information.
+## Marketplace
+- `/market configure channel`, `/market stats`, `/market reports`, `/market report-review`.
+- `/seller register bio`, `/seller profile [member]`, `/seller apply`, `/seller verify member decision [note]`, `/seller reviews [member]`, `/seller review member listing_id rating comment`.
+- `/listing create`, `/listing browse`, `/listing view listing_id`, `/listing edit listing_id`, `/listing close listing_id`, `/listing favorite listing_id`, `/listing favorites`, `/listing report listing_id reason [details]`, `/listing mark-sold listing_id buyer`, `/listing confirm-sale listing_id`.
 
-## Server setup and welcome
+## Community and leveling (Arcane replacement)
+- `/levels setup channel` - Enable XP and choose the level-up announcement channel.
+- `/levels disable` - Stop XP collection without deleting existing progress.
+- `/levels profile [member]`, `/levels leaderboard`.
+- `/levels reward level role`, `/levels rewards` - Configure safe role rewards.
+- Messages earn 5-15 XP, with a 60-second per-member cooldown.
 
-- `/setup [staff_role]` - Create or refresh welcome and support-channel setup.
-- `/welcome setup channel [message]` - Configure the welcome destination and text.
-- `/welcome test` - Send a clearly formatted welcome preview.
-- `/welcome disable` - Disable automatic join welcomes.
+## Moderation (Carl-bot replacement)
+- `/moderation purge amount`, `/moderation timeout member minutes [reason]`.
+- `/moderation warn member reason`, `/moderation warnings member`, `/moderation clear-warnings member`.
+- `/moderation kick member [reason]`, `/moderation ban member [reason] [delete_message_days]`.
+- `/moderation set-log channel` - Configure the moderation log channel.
+- `/moderation automod enabled` - Enable or disable the conservative repeated-identical-message flood guard. When enabled it removes repeated messages and applies a short timeout if allowed.
 
-Automatic real join welcomes require Server Members Intent in the Discord Developer Portal and `ENABLE_MEMBER_INTENT=true` in Railway.
+## Referrals (InviteManager replacement)
+- `/referrals setup channel`, `/referrals profile [member]`, `/referrals leaderboard`.
+- Invite attribution is best effort and requires Server Members Intent and Manage Server / invite access.
 
-## Support tickets
+## Temporary voice (VoiceMaster replacement)
+- `/voice setup trigger [category] [user_limit]` - Joining the trigger creates a private temporary room.
+- `/voice allow member`, `/voice deny member`, `/voice rename name`, `/voice limit limit`.
+- Empty temporary rooms are removed automatically.
 
-- `/tickets setup [panel_channel] [log_channel] [staff_role]` - Create or refresh the ticket panel and private log destination.
-- `/tickets close` - Close the current ticket, where the user has permission.
+## Self-assign roles
+- `/roles allow role`, `/roles remove role`, `/roles menu [channel]`.
+- Only staff-approved roles without Administrator, Manage Server, Manage Roles, Manage Channels, moderation, or webhook permissions may be offered.
 
-## Marketplace administration
+## Partnerships and directory (Automator / in-server bump replacement)
+- `/partners setup channel`, `/partners add name invite description`, `/partners remove name`, `/partners list`.
+- Active partners rotate to the configured spotlight channel once per hour.
+- `/directory setup channel`, `/directory publish invite description`, `/directory bump`.
+- Directory bumps refresh the Market Central server listing inside this Discord server with a six-hour cooldown.
 
-- `/market configure channel` - Set the channel where listings are published. Manage Server required.
-- `/market stats` - Show marketplace statistics. Manage Server required.
-- `/market reports` - Show pending reports for human review. Manage Server required.
-- `/market report-review` - Record a report review decision. Manage Server required.
+## Webhooks and status
+- `/webhooks create channel` - Create and test a branded webhook; its token is shown ephemerally and is not stored.
+- `/announce channel title message` - Publish a branded announcement.
+- `/community-status` - Show which features are configured.
 
-## Seller tools
-
-- `/seller register bio` - Create or update your seller profile.
-- `/seller profile [member]` - View a seller profile.
-- `/seller apply` - Request staff verification.
-- `/seller verify member decision [note]` - Staff verification decision. Manage Server required.
-- `/seller reviews [member]` - View recent completed-sale reviews.
-- `/seller review member listing_id rating comment` - Review a seller after the buyer-confirmed sale.
-
-## Listing tools
-
-- `/listing create` - Publish a listing after marketplace configuration and seller registration.
-- `/listing browse [query] [category] [sort]` - Browse and paginate active listings.
-- `/listing view listing_id` - View a listing.
-- `/listing edit listing_id` - Edit your active listing.
-- `/listing close listing_id` - Archive your listing.
-- `/listing favorite listing_id` - Toggle a saved listing.
-- `/listing favorites` - View your saved listings.
-- `/listing report listing_id reason [details]` - Send a listing concern to staff.
-- `/listing mark-sold listing_id buyer` - Ask a buyer to confirm a sale.
-- `/listing confirm-sale listing_id` - Confirm a sale when you are the buyer selected by the seller.
-
-## Webhooks and moderation
-
-- `/webhooks create channel` - Create and test a branded webhook; its URL is secret.
-- `/announce channel title message` - Send a branded announcement.
-- `/moderation purge amount` - Remove a limited number of recent messages; staff permissions apply.
-- `/moderation timeout member duration reason` - Apply a moderation timeout; role hierarchy and permissions apply.
-
-See [MARKETPLACE_V2.md](MARKETPLACE_V2.md) for marketplace behavior and known limitations, and [SECURITY.md](SECURITY.md) for security boundaries.
+## Required privileged intents
+- Set `ENABLE_MEMBER_INTENT=true` in Railway and enable **Server Members Intent** in the Discord Developer Portal for real join welcomes and invite attribution.
+- Set `ENABLE_MESSAGE_CONTENT_INTENT=true` in Railway and enable **Message Content Intent** in the Developer Portal for XP and repeated-message flood protection.
+- Do not enable either environment variable until the matching Developer Portal intent is enabled. The bot's other slash commands still work without these intents.

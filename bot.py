@@ -665,7 +665,11 @@ def main() -> None:
     if MEMBER_INTENT:
         log.info("Member join welcome listener enabled. Ensure Server Members Intent is enabled in the Developer Portal.")
     else:
-        log.warning("Join welcomes are off until ENABLE_MEMBER_INTENT=true and Server Members Intent is enabled.")
+        log.warning("Join welcomes and referral tracking need ENABLE_MEMBER_INTENT=true plus Server Members Intent in the Developer Portal.")
+    if MESSAGE_CONTENT_INTENT:
+        log.info("Message Content Intent enabled for leveling and repeated-message protection.")
+    else:
+        log.warning("Leveling and repeated-message protection need ENABLE_MESSAGE_CONTENT_INTENT=true plus Message Content Intent in the Developer Portal.")
     init_db()
     client.run(TOKEN, log_handler=None)
 
