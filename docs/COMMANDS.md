@@ -1,21 +1,56 @@
-# Commands
+# Market Central commands
 
-| Command | Permission | Purpose |
-| --- | --- | --- |
-| /ping, /about | Everyone | Status and bot information |
-| /setup | Manage Server | Creates welcome channel, ticket panel, private support category and ticket logs |
-| /welcome setup | Manage Server | Sets welcome channel and custom message |
-| /welcome test | Manage Server | Sends a welcome preview |
-| /welcome disable | Manage Server | Disables automatic join messages |
-| /tickets setup | Manage Channels | Creates or refreshes the ticket panel |
-| /tickets close | Ticket opener or staff | Closes ticket, locks opener and sends transcript to private logs |
-| /webhooks create | Manage Webhooks | Creates and tests a branded channel webhook; returns URL privately |
-| /announce | Manage Server | Posts a branded announcement embed |
-| /moderation purge | Manage Messages | Removes up to 100 non-pinned messages |
-| /moderation timeout | Moderate Members | Times a member out for 1 to 40,320 minutes |
+## Core, welcome and support
+- `/ping`, `/about` - Health and bot information.
+- `/setup [staff_role]` - Create or refresh the welcome channel and ticket system.
+- `/welcome setup channel [message]`, `/welcome test`, `/welcome disable` - Configure and preview welcome cards.
+- `/tickets setup [panel_channel] [log_channel] [staff_role]` - Create or refresh the private ticket panel and transcript channel.
+- `/tickets close` - Close the current ticket and send its transcript to private logs.
 
-Tickets are private by default. The opener, bot and optional support role can view the ticket. One open ticket is allowed per member per server. Transcript logs deny @everyone view access and are available to the bot and configured staff role; server administrators can see them through Administrator.
+## Marketplace
+- `/market configure channel`, `/market stats`, `/market reports`, `/market report-review`.
+- `/seller register bio`, `/seller profile [member]`, `/seller apply`, `/seller verify member decision [note]`, `/seller reviews [member]`, `/seller review member listing_id rating comment`.
+- `/listing create`, `/listing browse`, `/listing view listing_id`, `/listing edit listing_id`, `/listing close listing_id`, `/listing favorite listing_id`, `/listing favorites`, `/listing report listing_id reason [details]`, `/listing mark-sold listing_id buyer`, `/listing confirm-sale listing_id`.
 
-Welcome templates support {mention}, {server} and {member_count}. Automatic join messages require Server Members Intent to be enabled in the Discord Developer Portal and ENABLE_MEMBER_INTENT=true in the host environment.
+## Community and leveling (Arcane replacement)
+- `/levels setup channel` - Enable XP and choose the level-up announcement channel.
+- `/levels disable` - Stop XP collection without deleting existing progress.
+- `/levels profile [member]`, `/levels leaderboard`.
+- `/levels reward level role`, `/levels rewards` - Configure safe role rewards.
+- Messages earn 5-15 XP, with a 60-second per-member cooldown.
 
-Webhook URLs are credentials. The webhook command returns the URL only in an ephemeral response and the bot does not store it.
+## Moderation (Carl-bot replacement)
+- `/moderation purge amount`, `/moderation timeout member minutes [reason]`.
+- `/moderation warn member reason`, `/moderation warnings member`, `/moderation clear-warnings member`.
+- `/moderation kick member [reason]`, `/moderation ban member [reason] [delete_message_days]`.
+- `/moderation set-log channel` - Configure the moderation log channel.
+- `/moderation automod enabled` - Enable or disable the conservative repeated-identical-message flood guard. When enabled it removes repeated messages and applies a short timeout if allowed.
+
+## Referrals (InviteManager replacement)
+- `/referrals setup channel`, `/referrals profile [member]`, `/referrals leaderboard`.
+- Invite attribution is best effort and requires Server Members Intent and Manage Server / invite access.
+
+## Temporary voice (VoiceMaster replacement)
+- `/voice setup trigger [category] [user_limit]` - Joining the trigger creates a private temporary room.
+- `/voice allow member`, `/voice deny member`, `/voice rename name`, `/voice limit limit`.
+- Empty temporary rooms are removed automatically.
+
+## Self-assign roles
+- `/roles allow role`, `/roles remove role`, `/roles menu [channel]`.
+- Only staff-approved roles without Administrator, Manage Server, Manage Roles, Manage Channels, moderation, or webhook permissions may be offered.
+
+## Partnerships and directory (Automator / in-server bump replacement)
+- `/partners setup channel`, `/partners add name invite description`, `/partners remove name`, `/partners list`.
+- Active partners rotate to the configured spotlight channel once per hour.
+- `/directory setup channel`, `/directory publish invite description`, `/directory bump`.
+- Directory bumps refresh the Market Central server listing inside this Discord server with a six-hour cooldown.
+
+## Webhooks and status
+- `/webhooks create channel` - Create and test a branded webhook; its token is shown ephemerally and is not stored.
+- `/announce channel title message` - Publish a branded announcement.
+- `/community-status` - Show which features are configured.
+
+## Required privileged intents
+- Set `ENABLE_MEMBER_INTENT=true` in Railway and enable **Server Members Intent** in the Discord Developer Portal for real join welcomes and invite attribution.
+- Set `ENABLE_MESSAGE_CONTENT_INTENT=true` in Railway and enable **Message Content Intent** in the Developer Portal for XP and repeated-message flood protection.
+- Do not enable either environment variable until the matching Developer Portal intent is enabled. The bot's other slash commands still work without these intents.

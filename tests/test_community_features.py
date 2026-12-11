@@ -1,0 +1,77 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import discord
+from discord import app_commands
+
+from community_features import (
+    add_warning,
+    clear_warnings,
+    init_community_db,
+    level_for_xp,
+    list_warnings,
+    register_community_features,
+    valid_discord_invite,
+    xp_required_for_level,
+)
+
+
+class CommunityFeatureTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_dir.name) / "community.sqlite3"
+        init_community_db(self.db_path)
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def test_level_curve(self) -> None:
+        self.assertEqual(xp_required_for_level(0), 0)
+        self.assertEqual(level_for_xp(0), 0)
+        self.assertEqual(level_for_xp(xp_required_for_level(1) - 1), 0)
+        self.assertEqual(level_for_xp(xp_required_for_level(1)), 1)
+        self.assertEqual(level_for_xp(xp_required_for_level(5)), 5)
+
+    def test_invite_validation(self) -> None:
+        self.assertTrue(valid_discord_invite("https://discord.gg/example"))
+        self.assertTrue(valid_discord_invite("https://discord.com/invite/example-code"))
+        self.assertFalse(valid_discord_invite("javascript:alert(1)"))
+        self.assertFalse(valid_discord_invite("https://not-discord.example/invite/foo"))
+
+    def test_warning_lifecycle(self) -> None:
+        first = add_warning(self.db_path, 10, 20, 30, "First warning")
+        second = add_warning(self.db_path, 10, 20, 31, "Second warning")
+        self.assertGreater(second, first)
+        self.assertEqual(len(list_warnings(self.db_path, 10, 20)), 2)
+        self.assertEqual(clear_warnings(self.db_path, 10, 20), 2)
+        self.assertEqual(list_warnings(self.db_path, 10, 20), [])
+
+    def test_database_initialization_is_idempotent(self) -> None:
+        init_community_db(self.db_path)
+        init_community_db(self.db_path)
+
+    def test_feature_commands_serialize(self) -> None:
+        client = discord.Client(intents=discord.Intents.none())
+        tree = app_commands.CommandTree(client)
+        register_community_features(
+            client, tree, self.db_path, "Market Central",
+            lambda title, description="", color=discord.Color.blurple(): discord.Embed(
+                title=title, description=description, color=color
+            ),
+            discord.Color.green(), discord.Color.blurple(), discord.Color.red(),
+        )
+        names = {command.name for command in tree.get_commands()}
+        self.assertTrue({
+            "levels", "moderation", "referrals", "voice", "roles",
+            "partners", "directory", "community-status",
+        }.issubset(names))
+        for command in tree.get_commands():
+            command.to_dict(tree)
+        client._connection = None
+
+
+if __name__ == "__main__":
+    unittest.main()

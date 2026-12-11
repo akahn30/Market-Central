@@ -1,16 +1,30 @@
 # Market Central
 
-Market Central is a Discord community bot with branded embeds, welcome messages, private support tickets, transcript logging, branded webhooks and basic moderation.
+Market Central is the first-party Discord community and marketplace bot. It consolidates core features that were previously split across welcome, ticket, moderation, leveling, referral, temporary voice, partnership and directory bots.
 
-Features:
-- Configurable welcome channel and join message.
-- Persistent ticket panel with a short intake modal, private channels, one open ticket per member and close controls.
-- Ticket transcript files delivered to a private log channel.
-- Branded Discord webhook creation and a test post. The webhook URL is returned privately and not stored by the bot.
-- Branded announcement embeds.
-- Message purge and member timeout commands.
-- SQLite configuration on Railway's persistent volume.
+## Features
+- Marketplace listings, seller profiles, buyer-confirmed sales, reviews, favorites and human-reviewed reports.
+- Welcome messages and branded embeds.
+- Private support tickets, persistent panels and transcript logs.
+- Moderation: purge, timeout, warnings, kick, ban, staff logs and a conservative repeat-message flood guard.
+- XP leveling, leaderboards and safe level role rewards.
+- Invite attribution and referral leaderboards.
+- Private temporary voice rooms with owner controls and automatic cleanup.
+- Staff-approved self-assign role menus.
+- Hourly community partner spotlights and a first-party in-server server directory.
+- Branded webhook creation and announcement embeds.
 
-Run /setup in the server to create the welcome and support channels. Automatic join welcomes require Server Members Intent in the Discord Developer Portal and ENABLE_MEMBER_INTENT=true in Railway. The bot uses the least permissions needed for these features; do not grant Administrator.
+## Setup
+Run `/setup` to initialize welcome and tickets, then use `/community-status` and the feature-specific setup commands in [docs/COMMANDS.md](docs/COMMANDS.md). The bot uses the existing SQLite database on Railway's persistent `/app/data` volume. Marketplace and community tables are added without deleting existing ticket configuration or listings.
 
-See docs/SETUP.md, docs/COMMANDS.md and docs/SECURITY.md for configuration and safety details.
+## Privileged intents
+The Developer Portal and Railway must both be configured for the features that need gateway data:
+- Server Members Intent: `ENABLE_MEMBER_INTENT=true`, required for automatic join welcomes and invite attribution.
+- Message Content Intent: `ENABLE_MESSAGE_CONTENT_INTENT=true`, required for message XP and repeated-message flood protection.
+
+Do not set the Railway flags until the matching privileged intent is enabled in the Discord Developer Portal.
+
+## Deliberate boundaries
+Market Central does not process payments, hold funds, provide escrow, guarantee delivery, or automatically punish sellers based on marketplace reports. DISBOARD and Guilds.me have their own external discovery networks; the built-in directory can publish and bump a listing inside this server, but it cannot reproduce or post to those third-party networks. Existing webhook URLs are credentials and are not migrated or deleted by this release.
+
+See [docs/SETUP.md](docs/SETUP.md), [docs/COMMANDS.md](docs/COMMANDS.md), [docs/FULL_BOT_REPLACEMENT.md](docs/FULL_BOT_REPLACEMENT.md) and [docs/SECURITY.md](docs/SECURITY.md).

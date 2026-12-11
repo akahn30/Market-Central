@@ -8,12 +8,17 @@ from typing import Any
 import discord
 from discord import app_commands
 from dotenv import load_dotenv
+from marketplace import init_marketplace_db
+from marketplace_discord import (register_marketplace_commands, start_marketplace_expiry_task,
+                                 stop_marketplace_expiry_task)
+from community_features import register_community_features, stop_community_features
 
 load_dotenv()
 BRAND = os.getenv("BRAND_NAME", "Market Central").strip() or "Market Central"
 TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
 GUILD_ID = os.getenv("DISCORD_GUILD_ID", "").strip()
 MEMBER_INTENT = os.getenv("ENABLE_MEMBER_INTENT", "false").lower() in {"1", "true", "yes", "on"}
+MESSAGE_CONTENT_INTENT = os.getenv("ENABLE_MESSAGE_CONTENT_INTENT", "false").lower() in {"1", "true", "yes", "on"}
 DB_PATH = Path(os.getenv("DATABASE_PATH", "data/market_central.sqlite3"))
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(),
                     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
@@ -52,6 +57,7 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS tickets_open_idx ON tickets(guild_id, opener_id, status);
         """)
+    init_marketplace_db(DB_PATH)
 
 
 def get_config(guild_id: int) -> dict[str, Any]:
@@ -332,6 +338,7 @@ async def close_ticket(interaction: discord.Interaction) -> None:
 class MarketCentralClient(discord.Client):
     async def setup_hook(self) -> None:
         init_db()
+        await start_marketplace_expiry_task(self, DB_PATH, self._marketplace_update_listing)
         self.add_view(TicketPanelView())
         self.add_view(TicketCloseView())
         try:
@@ -346,15 +353,26 @@ class MarketCentralClient(discord.Client):
         except (ValueError, discord.DiscordException):
             log.exception("Command sync failed")
 
+    async def close(self) -> None:
+        await stop_marketplace_expiry_task(self)
+        await stop_community_features(self)
+        await super().close()
+
     async def on_ready(self) -> None:
         if self.user:
             log.info("Logged in as %s (%s).", self.user, self.user.id)
+        community_handler = getattr(self, "_community_on_ready", None)
+        if community_handler is not None:
+            await community_handler()
 
 
 intents = discord.Intents.default()
 intents.members = MEMBER_INTENT
+intents.message_content = MESSAGE_CONTENT_INTENT
 client = MarketCentralClient(intents=intents)
 tree = app_commands.CommandTree(client)
+register_marketplace_commands(tree, client, DB_PATH, BRAND, make_embed, GREEN, PURPLE)
+register_community_features(client, tree, DB_PATH, BRAND, make_embed, GREEN, PURPLE, RED)
 
 
 @tree.command(name="ping", description="Check whether Market Central is responding.")
@@ -627,21 +645,40 @@ tree.add_command(moderation)
 
 @client.event
 async def on_member_join(member: discord.Member) -> None:
-    if not MEMBER_INTENT:
-        return
-    settings = get_config(member.guild.id)
-    channel = member.guild.get_channel(settings.get("welcome_channel_id") or 0)
-    if not isinstance(channel, discord.TextChannel):
-        return
-    text = settings.get("welcome_message") or DEFAULT_WELCOME
-    text = text.replace("{mention}", member.mention).replace("{server}", member.guild.name)
-    text = text.replace("{member_count}", str(member.guild.member_count or ""))
-    card = make_embed(f"Welcome to {member.guild.name}!", text, GREEN)
-    card.set_thumbnail(url=member.display_avatar.url)
-    try:
-        await channel.send(embed=card, allowed_mentions=discord.AllowedMentions(users=[member]))
-    except discord.HTTPException:
-        log.exception("Welcome message failed for member %s", member.id)
+    if MEMBER_INTENT:
+        settings = get_config(member.guild.id)
+        channel = member.guild.get_channel(settings.get("welcome_channel_id") or 0)
+        if isinstance(channel, discord.TextChannel):
+            text = settings.get("welcome_message") or DEFAULT_WELCOME
+            text = text.replace("{mention}", member.mention).replace("{server}", member.guild.name)
+            text = text.replace("{member_count}", str(member.guild.member_count or ""))
+            card = make_embed(f"Welcome to {member.guild.name}!", text, GREEN)
+            card.set_thumbnail(url=member.display_avatar.url)
+            try:
+                await channel.send(embed=card, allowed_mentions=discord.AllowedMentions(users=[member]))
+            except discord.HTTPException:
+                log.exception("Welcome message failed for member %s", member.id)
+    community_handler = getattr(client, "_community_on_member_join", None)
+    if community_handler is not None:
+        await community_handler(member)
+
+
+@client.event
+async def on_message(message: discord.Message) -> None:
+    community_handler = getattr(client, "_community_on_message", None)
+    if community_handler is not None:
+        await community_handler(message)
+
+
+@client.event
+async def on_voice_state_update(
+    member: discord.Member,
+    before: discord.VoiceState,
+    after: discord.VoiceState,
+) -> None:
+    community_handler = getattr(client, "_community_on_voice_state_update", None)
+    if community_handler is not None:
+        await community_handler(member, before, after)
 
 
 def main() -> None:
@@ -655,7 +692,11 @@ def main() -> None:
     if MEMBER_INTENT:
         log.info("Member join welcome listener enabled. Ensure Server Members Intent is enabled in the Developer Portal.")
     else:
-        log.warning("Join welcomes are off until ENABLE_MEMBER_INTENT=true and Server Members Intent is enabled.")
+        log.warning("Join welcomes and referral tracking need ENABLE_MEMBER_INTENT=true plus Server Members Intent in the Developer Portal.")
+    if MESSAGE_CONTENT_INTENT:
+        log.info("Message Content Intent enabled for leveling and repeated-message protection.")
+    else:
+        log.warning("Leveling and repeated-message protection need ENABLE_MESSAGE_CONTENT_INTENT=true plus Message Content Intent in the Developer Portal.")
     init_db()
     client.run(TOKEN, log_handler=None)
 
