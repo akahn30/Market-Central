@@ -27,7 +27,7 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Compile Python files
-        run: python -m compileall -q bot.py marketplace.py marketplace_discord.py tests
+        run: python -m compileall -q bot.py marketplace.py marketplace_discord.py community_features.py tests
 
       - name: Run marketplace unit tests
         run: python -m unittest discover -s tests -v
