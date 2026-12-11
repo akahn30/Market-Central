@@ -5,12 +5,28 @@
   const loginError = document.querySelector("#login-error");
   const guildSelect = document.querySelector("#guild-select");
   const channelSelect = document.querySelector("#channel-select");
+  const communityChannelSelect = document.querySelector("#community-channel-select");
   const feed = document.querySelector("#message-feed");
   const toast = document.querySelector("#toast");
   let csrf = "";
   let selectedGuild = "";
   let lastFeedKey = "";
   let toastTimer;
+  let communityPostType = "prompt";
+  let communityPromptIndex = 0;
+  const communityPrompts = [
+    "What is one small win from this week that you would like to share?",
+    "What are you learning or exploring right now?",
+    "What is a tool, tip, or resource that made your work easier lately?",
+    "What kind of feedback would help you move a current idea forward?",
+  ];
+  const communityPostTitles = {
+    prompt: "Conversation starter",
+    question: "Community question",
+    collaboration: "Find collaborators",
+    introduction: "Introduction prompt",
+    announcement: "Announcement",
+  };
 
   async function request(path, options = {}) {
     const response = await fetch(path, {
@@ -83,6 +99,133 @@
     if (preferred) select.value = preferred;
   }
 
+  function getCommunityDraft() {
+    if (communityPostType === "announcement") {
+      const title = document.querySelector("#community-announcement-title").value.trim();
+      const message = document.querySelector("#community-announcement-message").value.trim();
+      return {
+        title: title || communityPostTitles.announcement,
+        content: title && message ? `${title}\n\n${message}` : "",
+        announcementTitle: title,
+        announcementMessage: message,
+      };
+    }
+    if (communityPostType === "prompt") {
+      return {
+        title: communityPostTitles.prompt,
+        content: `Community conversation starter\n\n${communityPrompts[communityPromptIndex]}`,
+      };
+    }
+    if (communityPostType === "question") {
+      const question = document.querySelector("#community-question").value.trim();
+      const context = document.querySelector("#community-context").value.trim();
+      return {
+        title: communityPostTitles.question,
+        content: question
+          ? `Question for the community\n\n${question}${context ? `\n\nContext\n${context}` : ""}`
+          : "",
+      };
+    }
+    if (communityPostType === "collaboration") {
+      const project = document.querySelector("#community-project").value.trim();
+      const lookingFor = document.querySelector("#community-looking-for").value.trim();
+      const skills = document.querySelector("#community-skills").value.trim();
+      return {
+        title: communityPostTitles.collaboration,
+        content: project && lookingFor
+          ? `Looking for collaborators\n\nProject or idea\n${project}\n\nLooking for\n${lookingFor}${skills ? `\n\nSkills and topics\n${skills}` : ""}`
+          : "",
+      };
+    }
+    const introduction = document.querySelector("#community-introduction").value.trim();
+    return {
+      title: communityPostTitles.introduction,
+      content: introduction ? `Introduction prompt\n\n${introduction}` : "",
+    };
+  }
+
+  function updateCommunityPreview() {
+    const draft = getCommunityDraft();
+    const previewChannel = communityChannelSelect.selectedOptions[0]?.textContent;
+    const announcement = communityPostType === "announcement";
+    const hasContent = announcement
+      ? Boolean(draft.announcementTitle && draft.announcementMessage)
+      : Boolean(draft.content);
+    const tooLong = announcement
+      ? draft.announcementTitle.length > 200 || draft.announcementMessage.length > 3500
+      : draft.content.length > 2000;
+    document.querySelector("#community-prompt-text").textContent =
+      communityPrompts[communityPromptIndex];
+    document.querySelector("#community-preview-title").textContent = draft.title;
+    document.querySelector("#community-preview-channel").textContent =
+      communityChannelSelect.value && previewChannel ? `#${previewChannel}` : "Choose a channel";
+    document.querySelector("#community-preview-message").textContent =
+      (announcement ? draft.announcementMessage : draft.content) || "Your post preview will appear here.";
+    document.querySelector("#community-character-count").textContent =
+      `${draft.content.length} / ${announcement ? "3,702" : "2,000"}`;
+    document.querySelector("#community-publish").disabled =
+      !selectedGuild || !communityChannelSelect.value || !hasContent || tooLong;
+  }
+
+  function renderEngagement(engagement = {}) {
+    const enabled = Boolean(engagement.levels_enabled);
+    const levelsState = document.querySelector("#levels-enabled-state");
+    levelsState.textContent = enabled ? "Leveling enabled" : "Leveling not set up";
+    levelsState.classList.toggle("enabled", enabled);
+    document.querySelector("#xp-member-count").textContent =
+      Number(engagement.xp_members || 0).toLocaleString();
+    document.querySelector("#xp-total").textContent =
+      Number(engagement.total_xp || 0).toLocaleString();
+    document.querySelector("#daily-checkin-count").textContent =
+      Number(engagement.daily_checkins_today || 0).toLocaleString();
+
+    const renderList = (selector, items, emptyText, getValues) => {
+      const list = document.querySelector(selector);
+      list.replaceChildren();
+      if (!items.length) {
+        const empty = document.createElement("li");
+        empty.className = "engagement-empty";
+        empty.textContent = emptyText;
+        list.append(empty);
+        return;
+      }
+      for (const item of items) {
+        const row = document.createElement("li");
+        for (const value of getValues(item)) {
+          const text = document.createElement("span");
+          text.textContent = value;
+          row.append(text);
+        }
+        list.append(row);
+      }
+    };
+
+    renderList("#xp-leaderboard", engagement.leaderboard || [], "No XP earned yet.", (item) => [
+      item.name, `${Number(item.xp).toLocaleString()} XP`,
+    ]);
+    renderList("#level-rewards", engagement.level_rewards || [], "No level rewards configured.", (item) => [
+      `Level ${item.level}`, item.name,
+    ]);
+    renderList("#self-roles", engagement.self_roles || [], "No self-assignable roles configured.", (name) => [
+      name,
+    ]);
+  }
+
+  function selectCommunityPostType(type) {
+    communityPostType = type;
+    document.querySelectorAll("[data-community-type]").forEach((button) => {
+      const selected = button.dataset.communityType === type;
+      button.setAttribute("aria-pressed", String(selected));
+    });
+    document.querySelectorAll("[data-community-fields]").forEach((fields) => {
+      fields.hidden = fields.dataset.communityFields !== type;
+    });
+    const status = document.querySelector("#community-status");
+    status.textContent = "";
+    status.classList.remove("error");
+    updateCommunityPreview();
+  }
+
   async function refreshState() {
     if (app.hidden) return;
     try {
@@ -93,6 +236,9 @@
       }
       updateSelect(guildSelect, state.guilds, state.selected_guild_id, "No servers available");
       updateSelect(channelSelect, state.channels, "", "No text channels available");
+      updateSelect(
+        communityChannelSelect, state.channels, channelSelect.value, "No text channels available",
+      );
       document.querySelector("#listing-count").textContent = state.stats.active_listings;
       document.querySelector("#ticket-count").textContent = state.stats.open_tickets;
       document.querySelector("#channel-count").textContent = state.channels.length;
@@ -107,6 +253,8 @@
       intentNotice.textContent =
         "Message text is not available. Enable ENABLE_MESSAGE_CONTENT_INTENT and the matching Discord Developer Portal intent to view live chat.";
       document.querySelector("#cap-members").textContent = "Not used by this panel";
+      updateCommunityPreview();
+      renderEngagement(state.engagement);
     } catch (error) {
       if (error.status === 401) {
         setSignedIn(false);
@@ -221,6 +369,81 @@
     refreshMessages();
   });
 
+  document.querySelectorAll("[data-community-type]").forEach((button) => {
+    button.addEventListener("click", () => selectCommunityPostType(button.dataset.communityType));
+  });
+
+  document.querySelector("#community-next-prompt").addEventListener("click", () => {
+    communityPromptIndex = (communityPromptIndex + 1) % communityPrompts.length;
+    updateCommunityPreview();
+  });
+
+  document.querySelectorAll(".community-input").forEach((input) => {
+    input.addEventListener("input", () => {
+      const status = document.querySelector("#community-status");
+      status.textContent = "";
+      status.classList.remove("error");
+      updateCommunityPreview();
+    });
+  });
+
+  communityChannelSelect.addEventListener("change", () => {
+    const status = document.querySelector("#community-status");
+    status.textContent = "";
+    status.classList.remove("error");
+    updateCommunityPreview();
+  });
+
+  document.querySelector("#community-publish").addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    const status = document.querySelector("#community-status");
+    const draft = getCommunityDraft();
+    const announcement = communityPostType === "announcement";
+    const hasContent = announcement
+      ? Boolean(draft.announcementTitle && draft.announcementMessage)
+      : Boolean(draft.content);
+    if (!selectedGuild || !communityChannelSelect.value || !hasContent) {
+      status.textContent = "Complete the post and choose a destination channel.";
+      status.classList.add("error");
+      return;
+    }
+    const tooLong = announcement
+      ? draft.announcementTitle.length > 200 || draft.announcementMessage.length > 3500
+      : draft.content.length > 2000;
+    if (tooLong) {
+      status.textContent = announcement
+        ? "Keep the title under 200 characters and the announcement under 3,500."
+        : "Keep the post under 2,000 characters.";
+      status.classList.add("error");
+      return;
+    }
+    const channelId = communityChannelSelect.value;
+    const channelName = communityChannelSelect.selectedOptions[0].textContent;
+    const guildId = selectedGuild;
+    button.disabled = true;
+    status.textContent = "";
+    status.classList.remove("error");
+    try {
+      await request(announcement ? "/api/announce" : "/api/send", {
+        method: "POST",
+        body: JSON.stringify({
+          channel_id: channelId,
+          guild_id: guildId,
+          ...(announcement
+            ? { title: draft.announcementTitle, message: draft.announcementMessage }
+            : { content: draft.content }),
+        }),
+      });
+      status.textContent = `${announcement ? "Announcement posted" : "Published"} to #${channelName}.`;
+      showToast(announcement ? "Announcement posted." : "Community post published.");
+    } catch (error) {
+      status.textContent = error.message;
+      status.classList.add("error");
+    } finally {
+      updateCommunityPreview();
+    }
+  });
+
   document.querySelector("#message-content").addEventListener("input", (event) => {
     document.querySelector("#char-count").textContent = `${event.target.value.length} / 2,000`;
   });
@@ -269,6 +492,20 @@
     }
   }).catch(() => {});
 
+  document.querySelectorAll(".nav-link").forEach((link) => {
+    link.addEventListener("click", () => {
+      document.querySelectorAll(".nav-link").forEach((item) => {
+        item.classList.remove("active");
+        item.removeAttribute("aria-current");
+      });
+      link.classList.add("active");
+      link.setAttribute("aria-current", "page");
+    });
+  });
+
+  document.querySelector("#community-prompt-text").textContent =
+    communityPrompts[communityPromptIndex];
+  selectCommunityPostType("prompt");
   setInterval(refreshState, 12000);
   setInterval(refreshMessages, 2500);
 })();

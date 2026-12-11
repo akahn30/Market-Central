@@ -12,6 +12,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -335,6 +336,37 @@ class WebPanel:
                         self._json(400, {"error": str(exc)})
                     else:
                         self._json(200, {"sent": True})
+                elif path == "/api/announce":
+                    session = self._require_write_auth()
+                    if session is None:
+                        return
+                    channel_id = body.get("channel_id")
+                    guild_id = body.get("guild_id")
+                    title = body.get("title")
+                    message = body.get("message")
+                    if (not isinstance(channel_id, str) or not channel_id.isdecimal()
+                            or not isinstance(guild_id, str) or not guild_id.isdecimal()):
+                        self._json(400, {"error": "Choose a valid text channel."})
+                        return
+                    if not isinstance(title, str) or not 1 <= len(title.strip()) <= 200:
+                        self._json(400, {"error": "Announcement titles must contain 1 to 200 characters."})
+                        return
+                    if not isinstance(message, str) or not 1 <= len(message.strip()) <= 3500:
+                        self._json(400, {"error": "Announcements must contain 1 to 3,500 characters."})
+                        return
+                    future = asyncio.run_coroutine_threadsafe(
+                        panel._send_announcement(
+                            int(guild_id), int(channel_id), title.strip(), message.strip(),
+                        ),
+                        panel.client.loop)
+                    try:
+                        future.result(timeout=15)
+                    except (TimeoutError, discord.HTTPException):
+                        self._json(502, {"error": "Discord could not post that announcement."})
+                    except ValueError as exc:
+                        self._json(400, {"error": str(exc)})
+                    else:
+                        self._json(200, {"sent": True})
                 else:
                     self._json(404, {"error": "Not found."})
 
@@ -404,9 +436,18 @@ class WebPanel:
                 "selected_guild_id": None,
                 "channels": [],
                 "stats": {"active_listings": 0, "open_tickets": 0},
+                "engagement": {
+                    "levels_enabled": False,
+                    "total_xp": 0,
+                    "xp_members": 0,
+                    "daily_checkins_today": 0,
+                    "leaderboard": [],
+                    "level_rewards": [],
+                    "self_roles": [],
+                },
                 "message_content_enabled": self.message_content_enabled,
             }
-        with sqlite3.connect(self.db_path, timeout=5) as conn:
+        with closing(sqlite3.connect(self.db_path, timeout=5)) as conn:
             active_listings = conn.execute(
                 "SELECT COUNT(*) FROM market_listings WHERE guild_id=? AND status='active'",
                 (selected.id,),
@@ -428,8 +469,87 @@ class WebPanel:
             "selected_guild_id": str(selected.id),
             "channels": channels,
             "stats": {"active_listings": active_listings, "open_tickets": open_tickets},
+            "engagement": self._engagement_state(selected),
             "message_content_enabled": self.message_content_enabled,
         }
+
+    def _engagement_state(self, guild: Any) -> dict[str, Any]:
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        with closing(sqlite3.connect(self.db_path, timeout=5)) as conn:
+            conn.row_factory = sqlite3.Row
+            config = conn.execute(
+                "SELECT levels_enabled FROM community_config WHERE guild_id=?",
+                (guild.id,),
+            ).fetchone()
+            totals = conn.execute(
+                "SELECT COUNT(*) AS members,COALESCE(SUM(xp),0) AS total_xp "
+                "FROM community_levels WHERE guild_id=?",
+                (guild.id,),
+            ).fetchone()
+            checkins_today = conn.execute(
+                "SELECT COUNT(*) FROM community_daily_checkins WHERE guild_id=? AND last_date=?",
+                (guild.id, today),
+            ).fetchone()[0]
+            leaders = conn.execute(
+                "SELECT user_id,xp FROM community_levels WHERE guild_id=? "
+                "ORDER BY xp DESC,user_id LIMIT 10",
+                (guild.id,),
+            ).fetchall()
+            rewards = conn.execute(
+                "SELECT level,role_id FROM community_level_rewards WHERE guild_id=? ORDER BY level",
+                (guild.id,),
+            ).fetchall()
+            roles = conn.execute(
+                "SELECT role_id FROM community_allowed_roles WHERE guild_id=? ORDER BY role_id",
+                (guild.id,),
+            ).fetchall()
+
+        leaderboard = []
+        for row in leaders:
+            member = guild.get_member(int(row["user_id"]))
+            leaderboard.append({
+                "name": member.display_name if member else "Member",
+                "xp": int(row["xp"]),
+            })
+        level_rewards = []
+        for row in rewards:
+            role = guild.get_role(int(row["role_id"]))
+            level_rewards.append({
+                "level": int(row["level"]),
+                "name": role.name if role else "Removed role",
+            })
+        self_roles = []
+        for row in roles:
+            role = guild.get_role(int(row["role_id"]))
+            if role:
+                self_roles.append(role.name)
+
+        return {
+            "levels_enabled": bool(config["levels_enabled"]) if config else False,
+            "total_xp": int(totals["total_xp"]),
+            "xp_members": int(totals["members"]),
+            "daily_checkins_today": int(checkins_today),
+            "leaderboard": leaderboard,
+            "level_rewards": level_rewards,
+            "self_roles": self_roles,
+        }
+
+    async def _send_announcement(
+        self, guild_id: int, channel_id: int, title: str, message: str,
+    ) -> None:
+        guild = self.client.get_guild(guild_id)
+        channel = guild.get_channel(channel_id) if guild else None
+        if not isinstance(channel, discord.TextChannel):
+            raise ValueError("Choose a text channel.")
+        embed = discord.Embed(
+            title=title,
+            description=message,
+            color=discord.Color.green(),
+            timestamp=discord.utils.utcnow(),
+        )
+        if self.client.user:
+            embed.set_author(name=str(self.client.user))
+        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     async def _send_message(self, guild_id: int, channel_id: int, content: str) -> None:
         guild = self.client.get_guild(guild_id)

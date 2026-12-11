@@ -14,7 +14,7 @@ import random
 import re
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +23,9 @@ from discord import app_commands
 
 log = logging.getLogger("market_central.community")
 INVITE_RE = re.compile(r"^https://(?:discord\.gg/[A-Za-z0-9-]+|discord\.com/invite/[A-Za-z0-9-]+)$")
+DAILY_CHECKIN_XP = 25
+DAILY_STREAK_BONUS_XP = 5
+DAILY_STREAK_BONUS_DAYS = 7
 CONFIG_COLUMNS = {
     "levels_enabled", "levels_channel_id", "referral_channel_id", "voice_trigger_id",
     "voice_category_id", "voice_user_limit", "mod_log_channel_id", "automod_enabled",
@@ -74,6 +77,58 @@ def connect_db(db_path: str | Path) -> Any:
         conn.close()
 
 
+def claim_daily_checkin(
+    db_path: str | Path, guild_id: int, user_id: int, claimed_on: date | None = None,
+) -> dict[str, int | bool]:
+    today = (claimed_on or utc_now().date()).isoformat()
+    yesterday = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
+    with connect_db(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        previous = conn.execute(
+            "SELECT last_date,streak,total_checkins FROM community_daily_checkins "
+            "WHERE guild_id=? AND user_id=?",
+            (guild_id, user_id),
+        ).fetchone()
+        if previous and previous["last_date"] == today:
+            xp_row = conn.execute(
+                "SELECT xp FROM community_levels WHERE guild_id=? AND user_id=?",
+                (guild_id, user_id),
+            ).fetchone()
+            return {
+                "claimed": False,
+                "streak": int(previous["streak"]),
+                "xp_awarded": 0,
+                "total_xp": int(xp_row["xp"]) if xp_row else 0,
+            }
+
+        streak = int(previous["streak"]) + 1 if previous and previous["last_date"] == yesterday else 1
+        bonus_days = min(streak - 1, DAILY_STREAK_BONUS_DAYS)
+        xp_awarded = DAILY_CHECKIN_XP + bonus_days * DAILY_STREAK_BONUS_XP
+        conn.execute(
+            "INSERT INTO community_daily_checkins(guild_id,user_id,last_date,streak,total_checkins) "
+            "VALUES(?,?,?,?,1) ON CONFLICT(guild_id,user_id) DO UPDATE SET "
+            "last_date=excluded.last_date,streak=excluded.streak,"
+            "total_checkins=community_daily_checkins.total_checkins+1",
+            (guild_id, user_id, today, streak),
+        )
+        conn.execute(
+            "INSERT INTO community_levels(guild_id,user_id,xp) VALUES(?,?,?) "
+            "ON CONFLICT(guild_id,user_id) DO UPDATE SET "
+            "xp=community_levels.xp+excluded.xp",
+            (guild_id, user_id, xp_awarded),
+        )
+        total_xp = conn.execute(
+            "SELECT xp FROM community_levels WHERE guild_id=? AND user_id=?",
+            (guild_id, user_id),
+        ).fetchone()["xp"]
+    return {
+        "claimed": True,
+        "streak": streak,
+        "xp_awarded": xp_awarded,
+        "total_xp": int(total_xp),
+    }
+
+
 def init_community_db(db_path: str | Path) -> None:
     with connect_db(db_path) as conn:
         conn.executescript("""
@@ -100,6 +155,14 @@ def init_community_db(db_path: str | Path) -> None:
                 user_id INTEGER NOT NULL,
                 xp INTEGER NOT NULL DEFAULT 0,
                 last_xp_at TEXT,
+                PRIMARY KEY(guild_id,user_id)
+            );
+            CREATE TABLE IF NOT EXISTS community_daily_checkins(
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                last_date TEXT NOT NULL,
+                streak INTEGER NOT NULL DEFAULT 1,
+                total_checkins INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY(guild_id,user_id)
             );
             CREATE TABLE IF NOT EXISTS community_level_rewards(
@@ -755,6 +818,52 @@ def register_community_features(
         )
 
     tree.add_command(levels)
+
+    @tree.command(name="daily", description="Check in for daily XP and keep your streak going.")
+    async def daily_checkin(interaction: discord.Interaction) -> None:
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("Use this command inside the server.", ephemeral=True)
+            return
+        if not get_config(db_path, interaction.guild.id).get("levels_enabled"):
+            await interaction.response.send_message(
+                "Daily check-ins are unavailable until staff enables leveling with `/levels setup`.",
+                ephemeral=True,
+            )
+            return
+
+        result = claim_daily_checkin(db_path, interaction.guild.id, interaction.user.id)
+        if not result["claimed"]:
+            await interaction.response.send_message(
+                f"You already checked in today. Your current streak is {result['streak']} day(s).",
+                ephemeral=True,
+            )
+            return
+
+        old_level = level_for_xp(int(result["total_xp"]) - int(result["xp_awarded"]))
+        new_level = level_for_xp(int(result["total_xp"]))
+        reward_note = ""
+        if new_level > old_level:
+            with connect_db(db_path) as conn:
+                reward = conn.execute(
+                    "SELECT role_id FROM community_level_rewards WHERE guild_id=? AND level<=? "
+                    "ORDER BY level DESC LIMIT 1",
+                    (interaction.guild.id, new_level),
+                ).fetchone()
+            role = interaction.guild.get_role(int(reward["role_id"])) if reward else None
+            if role and role_is_safe_for_self_assign(role, interaction.guild):
+                try:
+                    await interaction.user.add_roles(role, reason=f"Reached level {new_level}")
+                    reward_note = f" You unlocked the **{role.name}** role."
+                except discord.HTTPException:
+                    log.exception("Could not assign daily check-in level reward in guild %s",
+                                  interaction.guild.id)
+
+        await interaction.response.send_message(
+            f"Daily check-in complete: **+{result['xp_awarded']} XP**. "
+            f"Streak: **{result['streak']} day(s)**. "
+            f"Total: **{result['total_xp']} XP**.{reward_note}",
+            ephemeral=True,
+        )
 
     # Add replacement moderation commands to the existing moderation group.
     moderation = tree.get_command("moderation")

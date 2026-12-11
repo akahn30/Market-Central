@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from datetime import date, timedelta
 from pathlib import Path
 
 import discord
@@ -10,6 +11,7 @@ from discord import app_commands
 
 from community_features import (
     add_warning,
+    claim_daily_checkin,
     clear_warnings,
     get_config,
     init_community_db,
@@ -36,6 +38,31 @@ class CommunityFeatureTests(unittest.TestCase):
         self.assertEqual(level_for_xp(xp_required_for_level(1) - 1), 0)
         self.assertEqual(level_for_xp(xp_required_for_level(1)), 1)
         self.assertEqual(level_for_xp(xp_required_for_level(5)), 5)
+
+    def test_daily_checkin_is_once_per_day_and_rewards_streaks(self) -> None:
+        first = claim_daily_checkin(self.db_path, 10, 20, date(2026, 12, 1))
+        duplicate = claim_daily_checkin(self.db_path, 10, 20, date(2026, 12, 1))
+        consecutive = claim_daily_checkin(self.db_path, 10, 20, date(2026, 12, 2))
+        after_gap = claim_daily_checkin(self.db_path, 10, 20, date(2026, 12, 4))
+
+        self.assertEqual(first, {
+            "claimed": True, "streak": 1, "xp_awarded": 25, "total_xp": 25,
+        })
+        self.assertEqual(duplicate, {
+            "claimed": False, "streak": 1, "xp_awarded": 0, "total_xp": 25,
+        })
+        self.assertEqual(consecutive, {
+            "claimed": True, "streak": 2, "xp_awarded": 30, "total_xp": 55,
+        })
+        self.assertEqual(after_gap, {
+            "claimed": True, "streak": 1, "xp_awarded": 25, "total_xp": 80,
+        })
+        for day in range(1, 10):
+            capped_reward = claim_daily_checkin(
+                self.db_path, 10, 20, date(2026, 12, 4) + timedelta(days=day),
+            )
+        self.assertEqual(capped_reward["streak"], 10)
+        self.assertEqual(capped_reward["xp_awarded"], 60)
 
     def test_invite_validation(self) -> None:
         self.assertTrue(valid_discord_invite("https://discord.gg/example"))
@@ -89,7 +116,7 @@ class CommunityFeatureTests(unittest.TestCase):
         )
         names = {command.name for command in tree.get_commands()}
         self.assertTrue({
-            "levels", "moderation", "referrals", "voice", "roles",
+            "levels", "daily", "moderation", "referrals", "voice", "roles",
             "partners", "directory", "community", "community-status",
         }.issubset(names))
         for command in tree.get_commands():

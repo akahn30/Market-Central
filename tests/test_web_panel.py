@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import UTC, datetime
 from http.cookies import SimpleCookie
 from pathlib import Path
+from unittest.mock import patch
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import discord
+
+from community_features import init_community_db
 from web_panel import WebPanel, resolve_panel_binding
 
 
@@ -19,6 +26,36 @@ class _FakeClient:
 
     def is_ready(self) -> bool:
         return False
+
+
+class _FakeGuild:
+    id = 44
+    name = "Market Server"
+    text_channels: list[object] = []
+
+    def __init__(self) -> None:
+        self.members = {
+            55: SimpleNamespace(display_name="First member"),
+            56: SimpleNamespace(display_name="Second member"),
+        }
+        self.roles = {
+            77: SimpleNamespace(name="Level regular"),
+            78: SimpleNamespace(name="Maker"),
+        }
+
+    def get_member(self, member_id: int) -> object | None:
+        return self.members.get(member_id)
+
+    def get_role(self, role_id: int) -> object | None:
+        return self.roles.get(role_id)
+
+
+class _FakeTextChannel:
+    def __init__(self) -> None:
+        self.sent: dict[str, object] = {}
+
+    async def send(self, **kwargs: object) -> None:
+        self.sent = kwargs
 
 
 class WebPanelTests(unittest.TestCase):
@@ -69,6 +106,12 @@ class WebPanelTests(unittest.TestCase):
         status, result, _ = self._request("/api/session")
         self.assertEqual(status, 401)
         self.assertFalse(result["authenticated"])
+        status, _, _ = self._request(
+            "/api/announce", "POST",
+            {"guild_id": "44", "channel_id": "66", "title": "Update", "message": "Hello"},
+            {"Origin": self.origin},
+        )
+        self.assertEqual(status, 401)
 
         token, csrf = self._login()
         cookie = {"Cookie": f"market_central_session={token}", "Origin": self.origin}
@@ -82,6 +125,67 @@ class WebPanelTests(unittest.TestCase):
             "/api/logout", "POST", {}, {**cookie, "X-CSRF-Token": csrf})
         self.assertEqual(status, 200)
         self.assertFalse(result["authenticated"])
+
+    def test_announcement_rejects_empty_title_before_dispatch(self) -> None:
+        token, csrf = self._login()
+        status, result, _ = self._request(
+            "/api/announce", "POST",
+            {"guild_id": "44", "channel_id": "66", "title": " ", "message": "Hello"},
+            {
+                "Cookie": f"market_central_session={token}",
+                "Origin": self.origin,
+                "X-CSRF-Token": csrf,
+            },
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("title", result["error"])
+
+    def test_announcement_uses_embed_and_disables_mentions(self) -> None:
+        channel = _FakeTextChannel()
+        guild = SimpleNamespace(get_channel=lambda channel_id: channel if channel_id == 66 else None)
+        client = SimpleNamespace(get_guild=lambda guild_id: guild if guild_id == 44 else None, user=None)
+        panel = WebPanel(
+            client, Path(self.temp_dir.name) / "announce.sqlite3",
+            "a unique test password with enough length",
+        )
+        with patch("web_panel.discord.TextChannel", _FakeTextChannel):
+            asyncio.run(panel._send_announcement(44, 66, "Update", "@everyone check this"))
+
+        embed = channel.sent["embed"]
+        self.assertEqual(embed.title, "Update")
+        self.assertEqual(embed.description, "@everyone check this")
+        self.assertEqual(
+            channel.sent["allowed_mentions"].to_dict(),
+            discord.AllowedMentions.none().to_dict(),
+        )
+
+    def test_state_includes_xp_checkins_and_safe_role_names(self) -> None:
+        guild = _FakeGuild()
+        self.panel.client.guilds = [guild]
+        init_community_db(self.panel.db_path)
+        with closing(sqlite3.connect(self.panel.db_path)) as conn:
+            conn.executescript("""
+                CREATE TABLE market_listings(guild_id INTEGER, status TEXT);
+                CREATE TABLE tickets(guild_id INTEGER, status TEXT);
+                INSERT INTO community_config(guild_id,levels_enabled) VALUES(44,1);
+                INSERT INTO community_levels(guild_id,user_id,xp) VALUES(44,55,120),(44,56,80);
+                INSERT INTO community_daily_checkins(guild_id,user_id,last_date,streak,total_checkins)
+                    VALUES(44,55,date('now'),1,1);
+                INSERT INTO community_level_rewards(guild_id,level,role_id) VALUES(44,2,77);
+                INSERT INTO community_allowed_roles(guild_id,role_id,added_by,created_at)
+                    VALUES(44,78,99,'2026-01-01');
+            """)
+            conn.commit()
+
+        state = self.panel._state("44")
+        self.assertEqual(state["engagement"]["xp_members"], 2)
+        self.assertEqual(state["engagement"]["total_xp"], 200)
+        self.assertEqual(state["engagement"]["daily_checkins_today"], 1)
+        self.assertEqual(state["engagement"]["leaderboard"][0]["name"], "First member")
+        self.assertEqual(state["engagement"]["level_rewards"], [
+            {"level": 2, "name": "Level regular"},
+        ])
+        self.assertEqual(state["engagement"]["self_roles"], ["Maker"])
 
     def test_login_rejects_cross_origin_and_rate_limits_bad_passwords(self) -> None:
         status, _, _ = self._request(
@@ -143,6 +247,8 @@ class WebPanelTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
             page = response.read().decode("utf-8")
         self.assertIn("Market Central | Operations", page)
+        self.assertIn("Announcement", page)
+        self.assertIn('id="engagement"', page)
         with urlopen(f"{self.base_url}/assets/panel.css", timeout=3) as response:
             self.assertEqual(response.status, 200)
             stylesheet = response.read().decode("utf-8")

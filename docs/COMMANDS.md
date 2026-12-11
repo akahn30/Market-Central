@@ -19,6 +19,7 @@
 - `/levels profile [member]`, `/levels leaderboard`.
 - `/levels reward level role`, `/levels rewards` - Configure safe role rewards.
 - Messages earn 5-15 XP, with a 60-second per-member cooldown.
+- `/daily` - Claim 25 XP once per UTC day; consecutive check-ins add 5 XP per day, up to a 60 XP daily reward. Leveling must be enabled.
 
 ## Moderation (Carl-bot replacement)
 - `/moderation purge amount`, `/moderation timeout member minutes [reason]`.
