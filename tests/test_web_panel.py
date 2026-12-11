@@ -8,7 +8,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http.cookies import SimpleCookie
 from pathlib import Path
 from types import SimpleNamespace
@@ -70,6 +70,18 @@ class _FakeTextChannel:
 
     async def send(self, **kwargs: object) -> None:
         self.sent = kwargs
+
+
+class _FakeManageRole:
+    id = 77
+    name = "Managed role"
+    managed = False
+
+    def is_default(self) -> bool:
+        return False
+
+    def __ge__(self, other: object) -> bool:
+        return False
 
 
 class WebPanelTests(unittest.TestCase):
@@ -159,8 +171,13 @@ class WebPanelTests(unittest.TestCase):
 
     def test_announcement_uses_embed_and_disables_mentions(self) -> None:
         channel = _FakeTextChannel()
-        guild = SimpleNamespace(get_channel=lambda channel_id: channel if channel_id == 66 else None)
-        client = SimpleNamespace(get_guild=lambda guild_id: guild if guild_id == 44 else None, user=None)
+        guild = SimpleNamespace(
+            get_channel=lambda channel_id: channel if channel_id == 66 else None,
+        )
+        client = SimpleNamespace(
+            get_guild=lambda guild_id: guild if guild_id == 44 else None,
+            user=None,
+        )
         panel = WebPanel(
             client, Path(self.temp_dir.name) / "announce.sqlite3",
             "a unique test password with enough length",
@@ -185,8 +202,10 @@ class WebPanelTests(unittest.TestCase):
                 CREATE TABLE market_listings(guild_id INTEGER, status TEXT);
                 CREATE TABLE tickets(guild_id INTEGER, status TEXT);
                 INSERT INTO community_config(guild_id,levels_enabled) VALUES(44,1);
-                INSERT INTO community_levels(guild_id,user_id,xp) VALUES(44,55,120),(44,56,80);
-                INSERT INTO community_daily_checkins(guild_id,user_id,last_date,streak,total_checkins)
+                INSERT INTO community_levels(guild_id,user_id,xp)
+                    VALUES(44,55,120),(44,56,80);
+                INSERT INTO community_daily_checkins(
+                    guild_id,user_id,last_date,streak,total_checkins)
                     VALUES(44,55,date('now'),1,1);
                 INSERT INTO community_level_rewards(guild_id,level,role_id) VALUES(44,2,77);
                 INSERT INTO community_allowed_roles(guild_id,role_id,added_by,created_at)
@@ -320,6 +339,108 @@ class WebPanelTests(unittest.TestCase):
             exported = list(csv.DictReader(io.StringIO(response.read().decode("utf-8"))))
         self.assertEqual(exported[0]["event_type"], "message_edit")
         self.assertEqual(exported[0]["detail"], "Updated a post")
+
+    def test_scheduled_management_actions_require_login_csrf_and_valid_guild_channel(self) -> None:
+        guild = _FakeGuild()
+        channel = _FakeTextChannel()
+        guild.channels[66] = channel
+        guild.roles = []
+        guild.members = []
+        self.panel.client.guilds = [guild]
+        payload = {
+            "guild_id": "44",
+            "channel_id": "66",
+            "action_type": "reminder",
+            "title": "",
+            "content": "The event starts soon.",
+            "run_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+        }
+        status, result, _ = self._request(
+            "/api/manage/schedule", "POST", payload, {"Origin": self.origin},
+        )
+        self.assertEqual(status, 401)
+        self.assertIn("Sign in", result["error"])
+
+        token, csrf = self._login()
+        headers = {"Cookie": f"market_central_session={token}", "Origin": self.origin}
+        status, result, _ = self._request("/api/manage/schedule", "POST", payload, headers)
+        self.assertEqual(status, 403)
+        self.assertIn("token", result["error"])
+
+        with patch("web_panel.discord.TextChannel", _FakeTextChannel):
+            status, result, _ = self._request(
+                "/api/manage/schedule", "POST", payload,
+                {**headers, "X-CSRF-Token": csrf},
+            )
+        self.assertEqual(status, 200)
+        self.assertTrue(result["scheduled"])
+        state = self.panel._management_state("44")
+        self.assertEqual(state["scheduled"][0]["content"], "The event starts soon.")
+
+    def test_configuration_restore_requires_csrf_and_explicit_confirmation(self) -> None:
+        guild = _FakeGuild()
+        self.panel.client.guilds = [guild]
+        token, csrf = self._login()
+        headers = {
+            "Cookie": f"market_central_session={token}",
+            "Origin": self.origin,
+            "X-CSRF-Token": csrf,
+        }
+        backup = {
+            "format": "market-central-config",
+            "version": 1,
+            "guild_id": "44",
+            "tables": {},
+        }
+        payload = {"guild_id": "44", "backup": json.dumps(backup), "confirm": True}
+        status, result, _ = self._request(
+            "/api/management/restore", "POST", payload,
+            {key: value for key, value in headers.items() if key != "X-CSRF-Token"},
+        )
+        self.assertEqual(status, 403)
+        self.assertIn("token", result["error"])
+
+        payload["confirm"] = False
+        status, result, _ = self._request(
+            "/api/management/restore", "POST", payload, headers,
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("Confirm", result["error"])
+
+        payload["confirm"] = True
+        backup["tables"] = {"guild_config": [{"welcome_channel_id": 999}]}
+        payload["backup"] = json.dumps(backup)
+        status, result, _ = self._request(
+            "/api/management/restore", "POST", payload, headers,
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("not in this server", result["error"])
+
+        backup["tables"] = {}
+        payload["backup"] = json.dumps(backup)
+        payload["confirm"] = True
+        status, result, _ = self._request(
+            "/api/management/restore", "POST", payload, headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(result["restored"])
+
+    def test_bulk_role_updates_are_capped_and_require_confirmation(self) -> None:
+        guild = _FakeGuild()
+        guild.roles = {77: _FakeManageRole()}
+        self.panel.client.guilds = [guild]
+        base = {
+            "guild_id": "44",
+            "role_id": "77",
+            "member_ids": [str(member_id) for member_id in range(100, 126)],
+            "action": "add",
+        }
+        with self.assertRaisesRegex(ValueError, "between 1 and 25"):
+            self.panel._manage_request("/api/manage/member_roles", base)
+
+        base["member_ids"] = ["100"]
+        with self.assertRaisesRegex(ValueError, "Confirm"):
+            self.panel._manage_request("/api/manage/member_roles", base)
 
     def test_login_rejects_cross_origin_and_rate_limits_bad_passwords(self) -> None:
         status, _, _ = self._request(
