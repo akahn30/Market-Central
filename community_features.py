@@ -13,6 +13,7 @@ import logging
 import random
 import re
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -54,14 +55,22 @@ def valid_discord_invite(value: str) -> bool:
     return bool(INVITE_RE.fullmatch((value or "").strip()))
 
 
-def connect_db(db_path: str | Path) -> sqlite3.Connection:
+@contextmanager
+def connect_db(db_path: str | Path) -> Any:
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
-    return conn
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_community_db(db_path: str | Path) -> None:
@@ -421,6 +430,8 @@ def register_community_features(
             log.exception("Level-up notification failed")
 
     async def on_member_join(member: discord.Member) -> None:
+        if member.bot:
+            return
         # Invite attribution is best effort. Unknown or vanity joins are recorded as unknown.
         inviter_id = None
         invite_code = None
@@ -1106,3 +1117,15 @@ def register_community_features(
             embed=make_embed("Market Central feature status", "\n".join(lines), green),
             ephemeral=True,
         )
+
+
+async def stop_community_features(client: discord.Client) -> None:
+    """Stop the scheduled partner rotation cleanly during bot shutdown."""
+    task = getattr(client, "_community_partner_task", None)
+    if task is None or task.done():
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass

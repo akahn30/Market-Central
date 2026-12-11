@@ -353,6 +353,7 @@ class MarketCentralClient(discord.Client):
 
     async def close(self) -> None:
         await stop_marketplace_expiry_task(self)
+        await stop_community_features(self)
         await super().close()
 
     async def on_ready(self) -> None:
