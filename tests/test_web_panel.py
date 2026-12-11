@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 import sqlite3
 import tempfile
@@ -9,13 +11,14 @@ from contextlib import closing
 from datetime import UTC, datetime
 from http.cookies import SimpleCookie
 from pathlib import Path
-from unittest.mock import patch
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import discord
 
+from audit_service import LOG_EVENT_TYPES, init_audit_schema, record_audit_event
 from community_features import init_community_db
 from ticket_service import init_ticket_schema, save_ticket_transcript
 from web_panel import WebPanel, resolve_panel_binding
@@ -59,6 +62,9 @@ class _FakeGuild:
 
 
 class _FakeTextChannel:
+    id = 66
+    name = "audit-logs"
+
     def __init__(self) -> None:
         self.sent: dict[str, object] = {}
 
@@ -74,6 +80,9 @@ class WebPanelTests(unittest.TestCase):
             "a unique test password with enough length", port=0,
             message_content_enabled=True,
         )
+        with closing(sqlite3.connect(self.panel.db_path)) as conn:
+            init_audit_schema(conn)
+            conn.commit()
         self.panel.start()
         self.base_url = f"http://127.0.0.1:{self.panel._server.server_port}"
         self.origin = self.base_url
@@ -259,6 +268,58 @@ class WebPanelTests(unittest.TestCase):
         )
         self.assertEqual(status, 400)
         self.assertIn("supported", result["error"])
+
+    def test_logging_settings_require_csrf_and_export_retained_events(self) -> None:
+        guild = _FakeGuild()
+        guild.channels[66] = _FakeTextChannel()
+        self.panel.client.guilds = [guild]
+        token, csrf = self._login()
+        cookie = f"market_central_session={token}"
+        payload = {
+            "guild_id": "44",
+            "retention_days": 30,
+            "weekly_channel_id": "66",
+            "channels": {event_type: "66" for event_type in LOG_EVENT_TYPES},
+        }
+
+        with patch("web_panel.discord.TextChannel", _FakeTextChannel):
+            status, result, _ = self._request(
+                "/api/logging/config", "POST", payload,
+                {"Cookie": cookie, "Origin": self.origin},
+            )
+            self.assertEqual(status, 403)
+            self.assertIn("token", result["error"])
+
+            status, result, _ = self._request(
+                "/api/logging/config", "POST", payload,
+                {
+                    "Cookie": cookie,
+                    "Origin": self.origin,
+                    "X-CSRF-Token": csrf,
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(result["saved"])
+
+        record_audit_event(self.panel.db_path, 44, "message_edit", "Updated a post")
+        status, result, _ = self._request(
+            "/api/logging?guild_id=44", headers={"Cookie": cookie},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(result["settings"]["retention_days"], 30)
+        self.assertEqual(result["settings"]["channels"]["message_edit"], "66")
+        self.assertEqual(result["logs"][0]["detail"], "Updated a post")
+
+        request = Request(
+            f"{self.base_url}/api/logs/export?guild_id=44",
+            headers={"Cookie": cookie},
+        )
+        with urlopen(request, timeout=3) as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn("attachment;", response.headers["Content-Disposition"])
+            exported = list(csv.DictReader(io.StringIO(response.read().decode("utf-8"))))
+        self.assertEqual(exported[0]["event_type"], "message_edit")
+        self.assertEqual(exported[0]["detail"], "Updated a post")
 
     def test_login_rejects_cross_origin_and_rate_limits_bad_passwords(self) -> None:
         status, _, _ = self._request(

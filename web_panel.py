@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import hmac
+import io
 import json
 import logging
 import os
@@ -21,6 +23,15 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import discord
+from audit_service import (
+    LOG_EVENT_TYPES,
+    RETENTION_OPTIONS,
+    get_audit_analytics,
+    get_audit_export,
+    get_audit_logs,
+    get_audit_settings,
+    save_audit_settings,
+)
 from ticket_service import (
     find_ticket_by_id,
     get_ticket_transcript,
@@ -130,6 +141,14 @@ class WebPanel:
                 body = value.encode("utf-8")
                 self.send_response(status)
                 self._headers(content_type, len(body))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _download(self, filename: str, value: str, content_type: str) -> None:
+                body = value.encode("utf-8")
+                self.send_response(200)
+                self._headers(content_type, len(body))
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -268,6 +287,45 @@ class WebPanel:
                         self._json(500, {"error": "Tickets could not be loaded."})
                     else:
                         self._json(200, tickets)
+                elif path == "/api/logging":
+                    if self._authorized() is None:
+                        return
+                    guild_id = parse_qs(urlsplit(self.path).query).get("guild_id", [""])[0]
+                    try:
+                        state = panel._logging_state(guild_id)
+                    except (sqlite3.Error, ValueError):
+                        log.exception("Could not read event logs and analytics")
+                        self._json(500, {"error": "Logs and analytics could not be loaded."})
+                    else:
+                        self._json(200, state)
+                elif path == "/api/logs/export":
+                    if self._authorized() is None:
+                        return
+                    guild_id = parse_qs(urlsplit(self.path).query).get("guild_id", [""])[0]
+                    if not guild_id.isdecimal():
+                        self._json(400, {"error": "Choose a valid server."})
+                        return
+                    if panel.client.get_guild(int(guild_id)) is None:
+                        self._json(404, {"error": "That server is not available to the bot."})
+                        return
+                    try:
+                        records = get_audit_export(panel.db_path, int(guild_id))
+                    except sqlite3.Error:
+                        log.exception("Could not export event logs")
+                        self._json(500, {"error": "The event log export could not be prepared."})
+                        return
+                    output = io.StringIO(newline="")
+                    writer = csv.DictWriter(output, fieldnames=[
+                        "event_id", "event_type", "actor_id", "subject_id",
+                        "channel_id", "detail", "created_at",
+                    ])
+                    writer.writeheader()
+                    writer.writerows(records)
+                    self._download(
+                        f"market-central-logs-{guild_id}.csv",
+                        output.getvalue(),
+                        "text/csv; charset=utf-8",
+                    )
                 elif path == "/api/tickets/transcript":
                     if self._authorized() is None:
                         return
@@ -450,6 +508,24 @@ class WebPanel:
                         self._json(500, {"error": "The ticket update could not be saved."})
                     else:
                         self._json(200, {"updated": True})
+                elif path == "/api/logging/config":
+                    session = self._require_write_auth()
+                    if session is None:
+                        return
+                    try:
+                        guild_id, retention_days, channels, weekly_channel_id = (
+                            panel._validate_audit_settings(body)
+                        )
+                        save_audit_settings(
+                            panel.db_path, guild_id, retention_days, channels, weekly_channel_id,
+                        )
+                    except ValueError as exc:
+                        self._json(400, {"error": str(exc)})
+                    except sqlite3.Error:
+                        log.exception("Could not save event log settings")
+                        self._json(500, {"error": "The log settings could not be saved."})
+                    else:
+                        self._json(200, {"saved": True})
                 else:
                     self._json(404, {"error": "Not found."})
 
@@ -555,6 +631,49 @@ class WebPanel:
             "engagement": self._engagement_state(selected),
             "message_content_enabled": self.message_content_enabled,
         }
+
+    def _logging_state(self, guild_id: str) -> dict[str, Any]:
+        if not guild_id.isdecimal():
+            return {"settings": None, "analytics": None, "logs": []}
+        guild = self.client.get_guild(int(guild_id))
+        if guild is None:
+            raise ValueError("Choose a server available to the bot.")
+        return {
+            "settings": get_audit_settings(self.db_path, guild.id),
+            "analytics": get_audit_analytics(self.db_path, guild.id, guild),
+            "logs": get_audit_logs(self.db_path, guild.id),
+        }
+
+    def _validate_audit_settings(
+        self, body: dict[str, Any],
+    ) -> tuple[int, int, dict[str, int | None], int | None]:
+        guild_id = body.get("guild_id")
+        retention_days = body.get("retention_days")
+        raw_channels = body.get("channels")
+        weekly_channel = body.get("weekly_channel_id")
+        if not isinstance(guild_id, str) or not guild_id.isdecimal():
+            raise ValueError("Choose a valid server.")
+        if type(retention_days) is not int or retention_days not in RETENTION_OPTIONS:
+            raise ValueError("Choose a supported log retention period.")
+        if not isinstance(raw_channels, dict) or set(raw_channels) != set(LOG_EVENT_TYPES):
+            raise ValueError("Choose a log channel for each supported event type.")
+        guild = self.client.get_guild(int(guild_id))
+        if guild is None:
+            raise ValueError("Choose a server available to the bot.")
+
+        def validate_channel(value: Any) -> int | None:
+            if value in ("", None):
+                return None
+            if not isinstance(value, str) or not value.isdecimal():
+                raise ValueError("Choose a valid text channel.")
+            channel = guild.get_channel(int(value))
+            if not isinstance(channel, discord.TextChannel):
+                raise ValueError("Choose a text channel in the selected server.")
+            return channel.id
+
+        channels = {event_type: validate_channel(raw_channels[event_type])
+                    for event_type in LOG_EVENT_TYPES}
+        return int(guild_id), retention_days, channels, validate_channel(weekly_channel)
 
     def _engagement_state(self, guild: Any) -> dict[str, Any]:
         today = time.strftime("%Y-%m-%d", time.gmtime())

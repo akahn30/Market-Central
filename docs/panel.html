@@ -51,6 +51,7 @@
         <a class="nav-link" href="#community-hub"><span class="nav-icon">✦</span> Community hub</a>
         <a class="nav-link" href="#engagement"><span class="nav-icon">★</span> XP &amp; roles</a>
         <a class="nav-link" href="#tickets"><span class="nav-icon">T</span> Tickets</a>
+        <a class="nav-link" href="#logs"><span class="nav-icon">◷</span> Logs &amp; analytics</a>
         <a class="nav-link" href="#controls"><span class="nav-icon">+</span> Bot controls</a>
       </nav>
       <div class="sidebar-bottom">
@@ -278,6 +279,84 @@
             <div class="ticket-empty">Tickets will appear here when the bot is connected.</div>
           </div>
           <p id="ticket-status-message" class="ticket-status-message" role="status"></p>
+        </section>
+
+        <section id="logs" class="panel audit-panel" aria-labelledby="audit-title">
+          <div class="tickets-heading">
+            <div>
+              <h2 id="audit-title">Logs &amp; analytics</h2>
+              <p>Server events, activity patterns, and invite growth. Times are shown in UTC.</p>
+            </div>
+            <a id="audit-export" class="ticket-action audit-export" href="/api/logs/export">Export CSV</a>
+          </div>
+          <div class="audit-comparisons" aria-label="Activity comparisons">
+            <article>
+              <span>Week over week</span>
+              <strong id="audit-week-current">—</strong>
+              <small id="audit-week-change">Waiting for activity</small>
+            </article>
+            <article>
+              <span>Month over month</span>
+              <strong id="audit-month-current">—</strong>
+              <small id="audit-month-change">Waiting for activity</small>
+            </article>
+          </div>
+          <div class="audit-analytics-grid">
+            <section aria-labelledby="audit-heatmap-title">
+              <div class="audit-subheading">
+                <h3 id="audit-heatmap-title">Busiest hours</h3>
+                <span>Past 30 days</span>
+              </div>
+              <div id="audit-heatmap" class="audit-heatmap" role="list" aria-label="Events by hour in UTC"></div>
+              <div class="audit-scale"><span>Quiet</span><span>Busy</span></div>
+            </section>
+            <section aria-labelledby="audit-inviters-title">
+              <div class="audit-subheading">
+                <h3 id="audit-inviters-title">Top inviters</h3>
+                <span>All recorded joins</span>
+              </div>
+              <ol id="audit-inviters" class="engagement-list"></ol>
+            </section>
+          </div>
+          <form id="audit-settings" class="audit-settings">
+            <div class="audit-settings-heading">
+              <div>
+                <h3>Event destinations</h3>
+                <p>Choose where each type of event is posted. Unselected events remain in the dashboard log.</p>
+              </div>
+            </div>
+            <div class="audit-channel-grid">
+              <label>Message edits<select data-log-channel="message_edit"></select></label>
+              <label>Message deletions<select data-log-channel="message_delete"></select></label>
+              <label>Member joins<select data-log-channel="member_join"></select></label>
+              <label>Member leaves<select data-log-channel="member_leave"></select></label>
+              <label>Voice activity<select data-log-channel="voice"></select></label>
+              <label>Role changes<select data-log-channel="role_change"></select></label>
+              <label>Bans and unbans<select data-log-channel="ban"></select></label>
+              <label>Weekly summary<select id="audit-weekly-channel"></select></label>
+              <label>Keep event logs for
+                <select id="audit-retention">
+                  <option value="7">7 days</option>
+                  <option value="30">30 days</option>
+                  <option value="90">90 days</option>
+                  <option value="365">365 days</option>
+                </select>
+              </label>
+            </div>
+            <div class="audit-save-row">
+              <p id="audit-settings-status" class="ticket-status-message" role="status"></p>
+              <button id="audit-save" class="button button-primary" type="submit">Save log settings</button>
+            </div>
+          </form>
+          <div class="audit-log-heading">
+            <div>
+              <h3>Recent events</h3>
+              <p id="audit-retention-note">Logs follow the selected retention period.</p>
+            </div>
+          </div>
+          <div id="audit-log-list" class="audit-log-list" aria-live="polite">
+            <div class="ticket-empty">No server events recorded yet.</div>
+          </div>
         </section>
 
         <section class="panel system-panel" aria-labelledby="system-title">
