@@ -357,6 +357,26 @@ client = MarketCentralClient(intents=intents)
 tree = app_commands.CommandTree(client)
 
 
+@tree.command(name="ping", description="Check whether Market Central is responding.")
+async def ping(interaction: discord.Interaction) -> None:
+    latency_ms = round(client.latency * 1000)
+    await interaction.response.send_message(
+        f"🏓 Pong! Market Central is responding. Gateway latency: {latency_ms} ms.",
+        ephemeral=True,
+    )
+
+
+@tree.command(name="about", description="Show information about Market Central.")
+async def about(interaction: discord.Interaction) -> None:
+    card = make_embed(
+        "Market Central",
+        "Your community hub for support, welcome messages and branded server tools.",
+    )
+    if client.user:
+        card.set_thumbnail(url=client.user.display_avatar.url)
+    await interaction.response.send_message(embed=card, ephemeral=True)
+
+
 @tree.command(name="setup", description="Set up welcome messages and private support tickets.")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.describe(staff_role="Optional role allowed to view private tickets and transcripts.")
