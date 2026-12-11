@@ -50,6 +50,7 @@
         <a class="nav-link" href="#live-chat"><span class="nav-icon">≡</span> Live chat</a>
         <a class="nav-link" href="#community-hub"><span class="nav-icon">✦</span> Community hub</a>
         <a class="nav-link" href="#engagement"><span class="nav-icon">★</span> XP &amp; roles</a>
+        <a class="nav-link" href="#tickets"><span class="nav-icon">T</span> Tickets</a>
         <a class="nav-link" href="#controls"><span class="nav-icon">+</span> Bot controls</a>
       </nav>
       <div class="sidebar-bottom">
@@ -248,6 +249,35 @@
             </section>
           </div>
           <p class="engagement-help">Members claim daily XP with <code>/daily</code>. Staff can set up leveling with <code>/levels setup</code>, rewards with <code>/levels reward</code>, and safe role menus with <code>/roles allow</code> and <code>/roles menu</code>.</p>
+        </section>
+
+        <section id="tickets" class="panel tickets-panel" aria-labelledby="tickets-title">
+          <div class="tickets-heading">
+            <div>
+              <h2 id="tickets-title">Support tickets</h2>
+              <p>Find conversations, coordinate ownership, and resolve requests without leaving the dashboard.</p>
+            </div>
+            <span id="ticket-total" class="ticket-total">Loading tickets</span>
+          </div>
+          <div class="ticket-filters">
+            <label for="ticket-search">Search subject or member ID
+              <input id="ticket-search" type="search" maxlength="100" placeholder="Search tickets">
+            </label>
+            <label for="ticket-status-filter">Status
+              <select id="ticket-status-filter">
+                <option value="open">Open</option>
+                <option value="closed">Closed</option>
+                <option value="all">All tickets</option>
+              </select>
+            </label>
+            <label for="ticket-category-filter">Category
+              <select id="ticket-category-filter"><option value="">All categories</option></select>
+            </label>
+          </div>
+          <div id="ticket-list" class="ticket-list" aria-live="polite">
+            <div class="ticket-empty">Tickets will appear here when the bot is connected.</div>
+          </div>
+          <p id="ticket-status-message" class="ticket-status-message" role="status"></p>
         </section>
 
         <section class="panel system-panel" aria-labelledby="system-title">

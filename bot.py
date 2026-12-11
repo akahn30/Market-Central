@@ -12,6 +12,19 @@ from marketplace import init_marketplace_db
 from marketplace_discord import (register_marketplace_commands, start_marketplace_expiry_task,
                                  stop_marketplace_expiry_task)
 from community_features import register_community_features, stop_community_features
+from ticket_service import (
+    add_ticket_category,
+    claim_ticket,
+    find_ticket_by_id,
+    init_ticket_schema,
+    list_ticket_categories,
+    mark_ticket_closed,
+    release_ticket,
+    remove_ticket_category,
+    save_ticket_transcript,
+    set_ticket_rating,
+    tickets_waiting_for_rating,
+)
 from web_panel import resolve_panel_binding, start_panel
 
 load_dotenv()
@@ -59,6 +72,7 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS tickets_open_idx ON tickets(guild_id, opener_id, status);
         """)
+        init_ticket_schema(conn)
     init_marketplace_db(DB_PATH)
 
 
@@ -118,7 +132,35 @@ class TicketPanelView(discord.ui.View):
         if interaction.guild is None:
             await interaction.response.send_message("Use this panel inside the server.", ephemeral=True)
         else:
-            await interaction.response.send_modal(TicketModal())
+            categories = list_ticket_categories(DB_PATH, interaction.guild.id)
+            if categories:
+                await interaction.response.send_message(
+                    "Choose a category for your ticket.",
+                    view=TicketCategoryView(categories[:25]),
+                    ephemeral=True,
+                )
+            else:
+                await interaction.response.send_modal(TicketModal())
+
+
+class TicketCategorySelect(discord.ui.Select[Any]):
+    def __init__(self, categories: list[str]) -> None:
+        super().__init__(
+            placeholder="Choose a support category",
+            min_values=1,
+            max_values=1,
+            options=[discord.SelectOption(label=name[:100], value=name) for name in categories],
+            custom_id="marketcentral:ticket:category",
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(TicketModal(category=self.values[0]))
+
+
+class TicketCategoryView(discord.ui.View):
+    def __init__(self, categories: list[str]) -> None:
+        super().__init__(timeout=300)
+        self.add_item(TicketCategorySelect(categories))
 
 
 class TicketCloseView(discord.ui.View):
@@ -133,15 +175,23 @@ class TicketCloseView(discord.ui.View):
 
 
 class TicketModal(discord.ui.Modal, title="Open a support ticket"):
-    subject = discord.ui.TextInput(label="What do you need help with?", max_length=100,
-                                   placeholder="Short subject")
-    details = discord.ui.TextInput(label="Details", style=discord.TextStyle.paragraph,
-                                   max_length=1500, placeholder="Explain what you need help with.")
+    def __init__(self, category: str = "General") -> None:
+        super().__init__()
+        self.category = category
+        self.add_item(discord.ui.TextInput(
+            label="What do you need help with?", max_length=100, placeholder="Short subject",
+        ))
+        self.add_item(discord.ui.TextInput(
+            label="Details", style=discord.TextStyle.paragraph, max_length=1500,
+            placeholder="Explain what you need help with.",
+        ))
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            channel = await create_ticket(interaction, str(self.subject), str(self.details))
+            channel = await create_ticket(
+                interaction, str(self.children[0].value), str(self.children[1].value), self.category,
+            )
         except RuntimeError as exc:
             await interaction.followup.send(str(exc), ephemeral=True)
         except discord.Forbidden:
@@ -234,10 +284,17 @@ async def setup_ticket_channels(
     return panel_channel, category, log_channel
 
 
-async def create_ticket(interaction: discord.Interaction, subject: str, details: str) -> discord.TextChannel:
+async def create_ticket(
+    interaction: discord.Interaction, subject: str, details: str, category_name: str = "General",
+) -> discord.TextChannel:
     guild, member = interaction.guild, interaction.user
     if guild is None or not isinstance(member, discord.Member):
         raise RuntimeError("Tickets must be opened inside the server.")
+    categories = list_ticket_categories(DB_PATH, guild.id)
+    if categories and category_name not in categories:
+        raise RuntimeError("That ticket category is no longer available. Open a new ticket panel.")
+    if not categories:
+        category_name = "General"
     existing = find_open_ticket(guild.id, member.id)
     if existing:
         old = guild.get_channel(existing["channel_id"])
@@ -267,11 +324,14 @@ async def create_ticket(interaction: discord.Interaction, subject: str, details:
         reason=f"Support ticket opened by {member}")
     with db() as conn:
         conn.execute(
-            "INSERT INTO tickets(guild_id,channel_id,opener_id,subject,created_at) VALUES(?,?,?,?,?)",
-            (guild.id, channel.id, member.id, subject[:100], datetime.now(timezone.utc).isoformat()))
+            "INSERT INTO tickets(guild_id,channel_id,opener_id,subject,created_at,category) "
+            "VALUES(?,?,?,?,?,?)",
+            (guild.id, channel.id, member.id, subject[:100],
+             datetime.now(timezone.utc).isoformat(), category_name))
     content = f"{staff_role.mention} {member.mention}" if staff_role else member.mention
     card = make_embed(f"Ticket: {subject}", details, GREEN)
     card.add_field(name="Opened by", value=member.mention, inline=True)
+    card.add_field(name="Category", value=category_name, inline=True)
     card.add_field(name="Close when resolved", value="Use the Close ticket button below.", inline=True)
     await channel.send(
         content=content, embed=card, view=TicketCloseView(),
@@ -294,47 +354,134 @@ async def close_ticket(interaction: discord.Interaction) -> None:
             "Only the ticket opener or support staff can close this ticket.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True, thinking=True)
-    rows = []
-    async for message in channel.history(limit=500, oldest_first=True):
-        body = message.clean_content
-        if message.attachments:
-            body += " " + " ".join(item.url for item in message.attachments)
-        rows.append(f"[{message.created_at.strftime('%Y-%m-%d %H:%M UTC')}] "
-                    f"{message.author} ({message.author.id}): {body}")
-    upload = discord.File(
-        io.BytesIO(("\n".join(rows) or "No messages recorded.").encode("utf-8", errors="replace")),
-        filename=f"ticket-{ticket['ticket_id']}-transcript.txt")
-    logs = guild.get_channel(settings.get("ticket_log_channel_id") or 0)
-    transcript_sent = False
-    if isinstance(logs, discord.TextChannel):
-        log_card = make_embed(
-            "Ticket closed",
-            f"**Channel:** {channel.mention}\n**Opened by:** <@{ticket['opener_id']}>\n"
-            f"**Closed by:** {user.mention}\n**Subject:** {ticket['subject']}", RED)
-        try:
-            await logs.send(embed=log_card, file=upload)
-            transcript_sent = True
-        except discord.HTTPException:
-            log.exception("Ticket transcript upload failed")
-    with db() as conn:
-        conn.execute("UPDATE tickets SET status='closed', closed_at=? WHERE channel_id=?",
-                     (datetime.now(timezone.utc).isoformat(), channel.id))
-    opener = guild.get_member(ticket["opener_id"])
-    if opener:
-        await channel.set_permissions(opener, view_channel=True, send_messages=False,
-                                      read_message_history=True, attach_files=False)
     try:
-        await channel.edit(name=f"closed-{channel.name}"[:100],
-                           topic=f"Closed ticket | opener_id={ticket['opener_id']}")
-    except discord.HTTPException:
-        log.exception("Could not rename closed ticket")
+        transcript_sent = await close_ticket_channel(guild, channel, ticket, user)
+    except ValueError as exc:
+        await interaction.followup.send(str(exc), ephemeral=True)
+        return
+    except (sqlite3.Error, discord.HTTPException):
+        log.exception("Ticket closure could not be completed")
+        await interaction.followup.send(
+            "The transcript could not be archived, so the ticket was not closed. Try again.",
+            ephemeral=True,
+        )
+        return
     if interaction.message:
         try:
             await interaction.message.edit(view=None)
         except discord.HTTPException:
             pass
-    status = "Transcript sent to the private staff log." if transcript_sent else "Ticket closed, but the transcript could not be sent. Check bot access to the log channel."
+    status = ("Transcript saved and sent to the private staff log." if transcript_sent
+              else "Transcript saved; it could not be sent to the staff log. Check bot access.")
     await interaction.followup.send(status, ephemeral=True)
+
+
+async def close_ticket_channel(
+    guild: discord.Guild,
+    channel: discord.TextChannel,
+    ticket: dict[str, Any],
+    closed_by: discord.Member | None,
+) -> bool:
+    settings = get_config(guild.id)
+    rows = []
+    close_message = None
+    async for message in channel.history(limit=500, oldest_first=True):
+        if close_message is None and any(
+            component.custom_id == "marketcentral:ticket:close"
+            for row in message.components for component in row.children
+        ):
+            close_message = message
+        body = message.clean_content
+        if message.attachments:
+            body += " " + " ".join(item.url for item in message.attachments)
+        rows.append(f"[{message.created_at.strftime('%Y-%m-%d %H:%M UTC')}] "
+                    f"{message.author} ({message.author.id}): {body}")
+    transcript = "\n".join(rows) or "No messages recorded."
+    save_ticket_transcript(DB_PATH, int(ticket["ticket_id"]), transcript)
+    upload = discord.File(io.BytesIO(transcript.encode("utf-8", errors="replace")),
+                          filename=f"ticket-{ticket['ticket_id']}-transcript.txt")
+    logs = guild.get_channel(settings.get("ticket_log_channel_id") or 0)
+    transcript_sent = False
+    if isinstance(logs, discord.TextChannel):
+        closed_by_text = closed_by.mention if closed_by else "Dashboard staff"
+        log_card = make_embed(
+            "Ticket closed",
+            f"**Channel:** {channel.mention}\n**Opened by:** <@{ticket['opener_id']}>\n"
+            f"**Closed by:** {closed_by_text}\n**Subject:** {ticket['subject']}", RED)
+        try:
+            await logs.send(embed=log_card, file=upload)
+            transcript_sent = True
+        except discord.HTTPException:
+            log.exception("Ticket transcript upload failed")
+    mark_ticket_closed(DB_PATH, int(guild.id), int(ticket["ticket_id"]),
+                       closed_by.id if closed_by else None)
+    if close_message:
+        try:
+            await close_message.edit(view=None)
+        except discord.HTTPException:
+            log.exception("Could not remove the closed ticket button")
+    opener = guild.get_member(ticket["opener_id"])
+    try:
+        await channel.set_permissions(
+            opener or discord.Object(id=int(ticket["opener_id"])),
+            view_channel=True, send_messages=False, read_message_history=True, attach_files=False,
+        )
+    except discord.HTTPException:
+        log.exception("Could not make the closed ticket read-only for its opener")
+    try:
+        await channel.edit(name=f"closed-{channel.name}"[:100],
+                           topic=f"Closed ticket | opener_id={ticket['opener_id']}")
+    except discord.HTTPException:
+        log.exception("Could not rename closed ticket")
+    try:
+        rating_message = await channel.send(
+            content=f"<@{ticket['opener_id']}> How was your support experience?",
+            view=TicketRatingView(int(ticket["ticket_id"])),
+            allowed_mentions=discord.AllowedMentions(users=[opener] if opener else []),
+        )
+        with db() as conn:
+            conn.execute("UPDATE tickets SET rating_message_id=? WHERE ticket_id=?",
+                         (rating_message.id, ticket["ticket_id"]))
+    except discord.HTTPException:
+        log.exception("Could not post ticket rating prompt")
+    return transcript_sent
+
+
+class TicketRatingButton(discord.ui.Button[Any]):
+    def __init__(self, ticket_id: int, rating: int) -> None:
+        super().__init__(
+            label=f"{rating} ★",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"marketcentral:ticket:rate:{ticket_id}:{rating}",
+        )
+        self.ticket_id = ticket_id
+        self.rating = rating
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        ticket = find_ticket_by_id(DB_PATH, int(interaction.guild_id or 0), self.ticket_id)
+        if not ticket or interaction.user.id != ticket["opener_id"]:
+            await interaction.response.send_message(
+                "Only the person who opened this ticket can rate it.", ephemeral=True,
+            )
+            return
+        if not set_ticket_rating(
+            DB_PATH, int(interaction.guild_id or 0), self.ticket_id,
+            interaction.user.id, self.rating,
+        ):
+            await interaction.response.send_message(
+                "This ticket has already been rated.", ephemeral=True,
+            )
+            return
+        await interaction.response.send_message("Thanks for rating your support experience.", ephemeral=True)
+        if interaction.message:
+            await interaction.message.edit(content=f"Support experience rated {self.rating}/5.", view=None)
+
+
+class TicketRatingView(discord.ui.View):
+    def __init__(self, ticket_id: int) -> None:
+        super().__init__(timeout=None)
+        for rating in range(1, 6):
+            self.add_item(TicketRatingButton(ticket_id, rating))
 
 
 class MarketCentralClient(discord.Client):
@@ -353,6 +500,8 @@ class MarketCentralClient(discord.Client):
         await start_marketplace_expiry_task(self, DB_PATH, self._marketplace_update_listing)
         self.add_view(TicketPanelView())
         self.add_view(TicketCloseView())
+        for ticket_id, message_id in tickets_waiting_for_rating(DB_PATH):
+            self.add_view(TicketRatingView(ticket_id), message_id=message_id)
         try:
             if GUILD_ID:
                 target = discord.Object(id=int(GUILD_ID))
@@ -379,6 +528,60 @@ class MarketCentralClient(discord.Client):
         community_handler = getattr(self, "_community_on_ready", None)
         if community_handler is not None:
             await community_handler()
+
+    async def manage_ticket(
+        self, guild_id: int, ticket_id: int, action: str, payload: dict[str, str],
+    ) -> None:
+        guild = self.get_guild(guild_id)
+        ticket = find_ticket_by_id(DB_PATH, guild_id, ticket_id)
+        if guild is None or ticket is None:
+            raise ValueError("That ticket is no longer available.")
+        channel = guild.get_channel(int(ticket["channel_id"]))
+        if not isinstance(channel, discord.TextChannel):
+            raise ValueError("The ticket channel no longer exists.")
+        if action == "claim":
+            claim_ticket(DB_PATH, guild_id, ticket_id, None, "Dashboard staff")
+            return
+        if action == "release":
+            release_ticket(DB_PATH, guild_id, ticket_id)
+            return
+        if action == "close":
+            if ticket["status"] != "open":
+                raise ValueError("This ticket is already closed.")
+            await close_ticket_channel(guild, channel, ticket, None)
+            return
+        if action == "rename":
+            if ticket["status"] != "open":
+                raise ValueError("Only open tickets can be renamed.")
+            await channel.edit(name=payload["name"], reason="Ticket renamed from dashboard")
+            return
+        if ticket["status"] != "open":
+            raise ValueError("Only open tickets can be updated.")
+        if action in {"add_member", "remove_member"}:
+            member_id = int(payload["member_id"])
+            member = guild.get_member(member_id)
+            if member is None:
+                try:
+                    member = await guild.fetch_member(member_id)
+                except discord.NotFound as exc:
+                    raise ValueError("That member is not in this server.") from exc
+            if action == "add_member":
+                await channel.set_permissions(
+                    member, view_channel=True, send_messages=True, read_message_history=True,
+                    attach_files=True, reason="Added to ticket from dashboard",
+                )
+            else:
+                await channel.set_permissions(
+                    member, view_channel=False, send_messages=False, read_message_history=False,
+                    reason="Removed from ticket from dashboard",
+                )
+            return
+        if action == "reply":
+            await channel.send(
+                payload["content"], allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        raise ValueError("That ticket action is not supported.")
 
 
 intents = discord.Intents.default()
@@ -533,6 +736,51 @@ async def tickets_setup(interaction: discord.Interaction,
 @tickets.command(name="close", description="Close the current support ticket.")
 async def tickets_close(interaction: discord.Interaction) -> None:
     await close_ticket(interaction)
+
+
+@tickets.command(name="category-add", description="Add a ticket category.")
+@app_commands.default_permissions(manage_channels=True)
+@app_commands.describe(name="Short category shown when members open a ticket.")
+async def tickets_category_add(interaction: discord.Interaction, name: str) -> None:
+    if interaction.guild is None:
+        await interaction.response.send_message("Run this in a server.", ephemeral=True)
+        return
+    try:
+        add_ticket_category(DB_PATH, interaction.guild.id, name)
+    except ValueError as exc:
+        await interaction.response.send_message(str(exc), ephemeral=True)
+        return
+    await interaction.response.send_message(
+        f"Ticket category **{name.strip()}** added.", ephemeral=True,
+    )
+
+
+@tickets.command(name="category-remove", description="Remove a ticket category.")
+@app_commands.default_permissions(manage_channels=True)
+@app_commands.describe(name="The category to remove.")
+async def tickets_category_remove(interaction: discord.Interaction, name: str) -> None:
+    if interaction.guild is None:
+        await interaction.response.send_message("Run this in a server.", ephemeral=True)
+        return
+    if not remove_ticket_category(DB_PATH, interaction.guild.id, name):
+        await interaction.response.send_message("That ticket category does not exist.", ephemeral=True)
+        return
+    await interaction.response.send_message(
+        f"Ticket category **{name.strip()}** removed. Existing tickets are unchanged.",
+        ephemeral=True,
+    )
+
+
+@tickets.command(name="categories", description="List ticket categories.")
+async def tickets_categories(interaction: discord.Interaction) -> None:
+    if interaction.guild is None:
+        await interaction.response.send_message("Run this in a server.", ephemeral=True)
+        return
+    categories = list_ticket_categories(DB_PATH, interaction.guild.id)
+    await interaction.response.send_message(
+        "Configured categories: " + (", ".join(categories) if categories else "General (default)."),
+        ephemeral=True,
+    )
 
 
 tree.add_command(tickets)

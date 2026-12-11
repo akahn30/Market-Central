@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 import discord
 
 from community_features import init_community_db
+from ticket_service import init_ticket_schema, save_ticket_transcript
 from web_panel import WebPanel, resolve_panel_binding
 
 
@@ -27,6 +28,9 @@ class _FakeClient:
     def is_ready(self) -> bool:
         return False
 
+    def get_guild(self, guild_id: int) -> object | None:
+        return next((guild for guild in self.guilds if guild.id == guild_id), None)
+
 
 class _FakeGuild:
     id = 44
@@ -34,6 +38,7 @@ class _FakeGuild:
     text_channels: list[object] = []
 
     def __init__(self) -> None:
+        self.channels: dict[int, object] = {}
         self.members = {
             55: SimpleNamespace(display_name="First member"),
             56: SimpleNamespace(display_name="Second member"),
@@ -48,6 +53,9 @@ class _FakeGuild:
 
     def get_role(self, role_id: int) -> object | None:
         return self.roles.get(role_id)
+
+    def get_channel(self, channel_id: int) -> object | None:
+        return self.channels.get(channel_id)
 
 
 class _FakeTextChannel:
@@ -187,6 +195,71 @@ class WebPanelTests(unittest.TestCase):
         ])
         self.assertEqual(state["engagement"]["self_roles"], ["Maker"])
 
+    def test_ticket_api_lists_filters_and_returns_saved_transcript(self) -> None:
+        guild = _FakeGuild()
+        guild.channels[66] = SimpleNamespace(name="ticket-first-member")
+        self.panel.client.guilds = [guild]
+        with closing(sqlite3.connect(self.panel.db_path)) as conn:
+            init_ticket_schema(conn)
+            conn.execute(
+                "INSERT INTO tickets(guild_id,channel_id,opener_id,subject,created_at,category) "
+                "VALUES(44,66,55,'Cannot sign in','2026-02-01T10:00:00+00:00','Account')"
+            )
+            conn.execute(
+                "INSERT INTO ticket_categories(guild_id,name,created_at) VALUES(44,'Account','now')"
+            )
+            conn.commit()
+        save_ticket_transcript(self.panel.db_path, 1, "Member: I cannot sign in")
+        token, _ = self._login()
+        cookie = {"Cookie": f"market_central_session={token}"}
+
+        status, result, _ = self._request("/api/tickets?guild_id=44&status=open", headers=cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(result["categories"], ["Account"])
+        ticket = result["tickets"][0]
+        self.assertEqual(ticket["opener_name"], "First member")
+        self.assertEqual(ticket["channel_name"], "ticket-first-member")
+
+        status, result, _ = self._request(
+            "/api/tickets?guild_id=44&search=missing", headers=cookie,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(result["tickets"], [])
+
+        status, result, _ = self._request(
+            "/api/tickets/transcript?guild_id=44&ticket_id=1", headers=cookie,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(result["transcript"], "Member: I cannot sign in")
+
+    def test_ticket_mutations_require_existing_write_authentication(self) -> None:
+        status, result, _ = self._request(
+            "/api/tickets/action", "POST",
+            {"guild_id": "44", "ticket_id": "1", "action": "claim"},
+            {"Origin": self.origin},
+        )
+        self.assertEqual(status, 401)
+        self.assertIn("Sign in", result["error"])
+        token, csrf = self._login()
+        status, result, _ = self._request(
+            "/api/tickets/action", "POST",
+            {"guild_id": "44", "ticket_id": "1", "action": "claim"},
+            {"Origin": self.origin, "Cookie": f"market_central_session={token}"},
+        )
+        self.assertEqual(status, 403)
+        self.assertIn("token", result["error"])
+        status, result, _ = self._request(
+            "/api/tickets/action", "POST",
+            {"guild_id": "44", "ticket_id": "1", "action": []},
+            {
+                "Origin": self.origin,
+                "Cookie": f"market_central_session={token}",
+                "X-CSRF-Token": csrf,
+            },
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("supported", result["error"])
+
     def test_login_rejects_cross_origin_and_rate_limits_bad_passwords(self) -> None:
         status, _, _ = self._request(
             "/api/login", "POST", {"password": "a unique test password with enough length"},
@@ -249,6 +322,11 @@ class WebPanelTests(unittest.TestCase):
         self.assertIn("Market Central | Operations", page)
         self.assertIn("Announcement", page)
         self.assertIn('id="engagement"', page)
+        self.assertIn('id="tickets"', page)
+        with urlopen(f"{self.base_url}/assets/panel.js", timeout=3) as response:
+            script = response.read().decode("utf-8")
+        self.assertIn("/api/tickets/action", script)
+        self.assertIn("View transcript", script)
         with urlopen(f"{self.base_url}/assets/panel.css", timeout=3) as response:
             self.assertEqual(response.status, 200)
             stylesheet = response.read().decode("utf-8")

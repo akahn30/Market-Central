@@ -5,7 +5,9 @@
 - `/setup [staff_role]` - Create or refresh the welcome channel and ticket system.
 - `/welcome setup channel [message]`, `/welcome test`, `/welcome disable` - Configure and preview welcome cards.
 - `/tickets setup [panel_channel] [log_channel] [staff_role]` - Create or refresh the private ticket panel and transcript channel.
-- `/tickets close` - Close the current ticket and send its transcript to private logs.
+- `/tickets category-add name`, `/tickets category-remove name`, `/tickets categories` - Manage the choices shown when opening a ticket.
+- `/tickets close` - Archive the transcript to the database and private logs, close the channel, and ask the opener to rate support.
+- The web panel's **Tickets** page can search and filter tickets, claim or release them, rename channels, add or remove members, send canned replies, close tickets, and view saved transcripts.
 
 ## Marketplace
 - `/market configure channel`, `/market stats`, `/market reports`, `/market report-review`.

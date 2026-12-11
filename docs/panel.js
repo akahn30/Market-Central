@@ -6,6 +6,7 @@
   const guildSelect = document.querySelector("#guild-select");
   const channelSelect = document.querySelector("#channel-select");
   const communityChannelSelect = document.querySelector("#community-channel-select");
+  const ticketList = document.querySelector("#ticket-list");
   const feed = document.querySelector("#message-feed");
   const toast = document.querySelector("#toast");
   let csrf = "";
@@ -14,6 +15,7 @@
   let toastTimer;
   let communityPostType = "prompt";
   let communityPromptIndex = 0;
+  let ticketSearchTimer;
   const communityPrompts = [
     "What is one small win from this week that you would like to share?",
     "What are you learning or exploring right now?",
@@ -265,6 +267,217 @@
     }
   }
 
+  function makeTicketButton(label, action, ticket, disabled = false, danger = false) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `ticket-action${danger ? " danger" : ""}`;
+    button.textContent = label;
+    button.disabled = disabled;
+    button.addEventListener("click", async () => {
+      const card = button.closest(".ticket-card");
+      const extra = {};
+      if (action === "rename") extra.name = card.querySelector("[data-ticket-name]").value;
+      if (action === "add_member" || action === "remove_member") {
+        extra.member_id = card.querySelector("[data-ticket-member]").value.trim();
+      }
+      if (action === "reply") {
+        extra.content = card.querySelector("[data-ticket-reply]").value.trim();
+      }
+      await runTicketAction(ticket, action, extra);
+    });
+    return button;
+  }
+
+  async function runTicketAction(ticket, action, extra = {}) {
+    const status = document.querySelector("#ticket-status-message");
+    status.textContent = "";
+    status.classList.remove("error");
+    try {
+      await request("/api/tickets/action", {
+        method: "POST",
+        body: JSON.stringify({
+          guild_id: selectedGuild,
+          ticket_id: String(ticket.ticket_id),
+          action,
+          ...extra,
+        }),
+      });
+      status.textContent = action === "close" ? "Ticket closed and transcript archived."
+        : action === "reply" ? "Reply sent."
+          : action === "claim" ? "Ticket claimed."
+            : action === "release" ? "Ticket claim released."
+              : "Ticket updated.";
+      showToast(status.textContent);
+      await refreshTickets();
+      await refreshState();
+    } catch (error) {
+      status.textContent = error.message;
+      status.classList.add("error");
+    }
+  }
+
+  function renderTickets(tickets) {
+    ticketList.replaceChildren();
+    document.querySelector("#ticket-total").textContent =
+      `${tickets.length} ticket${tickets.length === 1 ? "" : "s"} shown`;
+    if (!tickets.length) {
+      const empty = document.createElement("div");
+      empty.className = "ticket-empty";
+      empty.textContent = "No tickets match these filters.";
+      ticketList.append(empty);
+      return;
+    }
+    const cannedReplies = [
+      ["Thanks for the details. Our team is reviewing this and will reply soon.",
+        "We’re reviewing this"],
+      ["Could you share the steps to reproduce the issue and any error message?",
+        "Request more details"],
+      ["This ticket is marked as resolved. Reply here if anything is still unclear.",
+        "Resolved"],
+    ];
+    for (const ticket of tickets) {
+      const open = ticket.status === "open";
+      const card = document.createElement("article");
+      card.className = "ticket-card";
+
+      const head = document.createElement("div");
+      head.className = "ticket-card-head";
+      const title = document.createElement("h3");
+      const ticketNumber = document.createElement("span");
+      ticketNumber.textContent = `#${ticket.ticket_id}`;
+      title.append(ticketNumber, document.createTextNode(ticket.subject));
+      const state = document.createElement("span");
+      state.className = `ticket-state${open ? "" : " closed"}`;
+      state.textContent = ticket.status;
+      head.append(title, state);
+
+      const meta = document.createElement("p");
+      meta.className = "ticket-meta";
+      const created = new Date(ticket.created_at);
+      const createdLabel = Number.isNaN(created.getTime()) ? ticket.created_at
+        : created.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+      const claimed = ticket.claimed_by_name
+        || (ticket.claimed_by ? `Discord user ${ticket.claimed_by}` : "Unclaimed");
+      const rating = ticket.rating ? `Rated ${ticket.rating}/5` : "Not rated";
+      meta.textContent = `${ticket.category} · ${ticket.opener_name} · ${createdLabel} · ${claimed}${open ? "" : ` · ${rating}`}`;
+      card.append(head, meta);
+
+      const tools = document.createElement("div");
+      tools.className = "ticket-tools";
+      const renameGroup = document.createElement("div");
+      const renameLabel = document.createElement("label");
+      renameLabel.textContent = "Channel name";
+      const nameInput = document.createElement("input");
+      nameInput.type = "text";
+      nameInput.maxLength = 100;
+      nameInput.value = ticket.channel_name || "";
+      nameInput.placeholder = "ticket-name";
+      nameInput.dataset.ticketName = "";
+      renameLabel.append(nameInput);
+      renameGroup.append(renameLabel);
+
+      const memberGroup = document.createElement("div");
+      const memberLabel = document.createElement("label");
+      memberLabel.textContent = "Discord member ID";
+      const memberInput = document.createElement("input");
+      memberInput.type = "text";
+      memberInput.inputMode = "numeric";
+      memberInput.placeholder = "Member ID";
+      memberInput.dataset.ticketMember = "";
+      memberLabel.append(memberInput);
+      memberGroup.append(memberLabel);
+
+      const replyGroup = document.createElement("div");
+      const replyLabel = document.createElement("label");
+      replyLabel.textContent = "Canned reply";
+      const replySelect = document.createElement("select");
+      for (const [value, label] of cannedReplies) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = label;
+        replySelect.append(option);
+      }
+      const replyInput = document.createElement("textarea");
+      replyInput.rows = 2;
+      replyInput.maxLength = 2000;
+      replyInput.value = cannedReplies[0][0];
+      replyInput.dataset.ticketReply = "";
+      replySelect.addEventListener("change", () => { replyInput.value = replySelect.value; });
+      replyLabel.append(replySelect);
+      replyGroup.append(replyLabel, replyInput);
+      tools.append(renameGroup, memberGroup, replyGroup);
+      card.append(tools);
+
+      const actions = document.createElement("div");
+      actions.className = "ticket-action-row";
+      actions.append(
+        makeTicketButton(ticket.claimed_by_name || ticket.claimed_by ? "Release" : "Claim",
+          ticket.claimed_by_name || ticket.claimed_by ? "release" : "claim", ticket, !open),
+        makeTicketButton("Rename", "rename", ticket, !open),
+        makeTicketButton("Add member", "add_member", ticket, !open),
+        makeTicketButton("Remove member", "remove_member", ticket, !open),
+        makeTicketButton("Send reply", "reply", ticket, !open),
+        makeTicketButton("Close ticket", "close", ticket, !open, true),
+      );
+      const transcriptButton = document.createElement("button");
+      transcriptButton.type = "button";
+      transcriptButton.className = "ticket-action";
+      transcriptButton.textContent = "View transcript";
+      transcriptButton.addEventListener("click", async () => {
+        const pre = card.querySelector(".ticket-transcript");
+        const status = document.querySelector("#ticket-status-message");
+        try {
+          const query = new URLSearchParams({
+            guild_id: selectedGuild,
+            ticket_id: String(ticket.ticket_id),
+          });
+          const result = await request(`/api/tickets/transcript?${query}`);
+          pre.textContent = result.transcript;
+          pre.hidden = false;
+        } catch (error) {
+          status.textContent = error.message;
+          status.classList.add("error");
+        }
+      });
+      actions.append(transcriptButton);
+      card.append(actions);
+      const transcript = document.createElement("pre");
+      transcript.className = "ticket-transcript";
+      transcript.hidden = true;
+      card.append(transcript);
+      ticketList.append(card);
+    }
+  }
+
+  async function refreshTickets() {
+    if (app.hidden || !selectedGuild) return;
+    try {
+      const query = new URLSearchParams({
+        guild_id: selectedGuild,
+        status: document.querySelector("#ticket-status-filter").value,
+        search: document.querySelector("#ticket-search").value.trim(),
+        category: document.querySelector("#ticket-category-filter").value,
+      });
+      const result = await request(`/api/tickets?${query}`);
+      const categorySelect = document.querySelector("#ticket-category-filter");
+      const selectedCategory = categorySelect.value;
+      categorySelect.replaceChildren(new Option("All categories", ""));
+      for (const category of result.categories) {
+        categorySelect.append(new Option(category, category));
+      }
+      if (result.categories.includes(selectedCategory)) categorySelect.value = selectedCategory;
+      renderTickets(result.tickets);
+    } catch (error) {
+      if (error.status === 401) {
+        setSignedIn(false);
+      } else {
+        document.querySelector("#ticket-total").textContent = "Unavailable";
+        document.querySelector("#ticket-status-message").textContent = error.message;
+        document.querySelector("#ticket-status-message").classList.add("error");
+      }
+    }
+  }
+
   function renderMessages(messages) {
     const key = messages.map((message) =>
       `${message.guild_id}:${message.channel_id}:${message.author_id}:${message.created_at}:${message.content}`
@@ -343,6 +556,7 @@
     setSignedIn(true);
     await refreshState();
     await refreshMessages();
+    await refreshTickets();
   }
 
   loginForm.addEventListener("submit", async (event) => {
@@ -367,7 +581,15 @@
     lastFeedKey = "";
     refreshState();
     refreshMessages();
+    refreshTickets();
   });
+
+  document.querySelector("#ticket-search").addEventListener("input", () => {
+    clearTimeout(ticketSearchTimer);
+    ticketSearchTimer = setTimeout(refreshTickets, 250);
+  });
+  document.querySelector("#ticket-status-filter").addEventListener("change", refreshTickets);
+  document.querySelector("#ticket-category-filter").addEventListener("change", refreshTickets);
 
   document.querySelectorAll("[data-community-type]").forEach((button) => {
     button.addEventListener("click", () => selectCommunityPostType(button.dataset.communityType));
@@ -508,4 +730,5 @@
   selectCommunityPostType("prompt");
   setInterval(refreshState, 12000);
   setInterval(refreshMessages, 2500);
+  setInterval(refreshTickets, 15000);
 })();

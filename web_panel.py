@@ -21,6 +21,12 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import discord
+from ticket_service import (
+    find_ticket_by_id,
+    get_ticket_transcript,
+    list_ticket_categories,
+    list_tickets,
+)
 
 log = logging.getLogger("market_central.panel")
 SESSION_COOKIE = "market_central_session"
@@ -245,6 +251,50 @@ class WebPanel:
                             message for message in messages if message["guild_id"] == guild_id
                         ]
                     self._json(200, {"messages": messages[-100:]})
+                elif path == "/api/tickets":
+                    if self._authorized() is None:
+                        return
+                    query = parse_qs(urlsplit(self.path).query)
+                    guild_id = query.get("guild_id", [""])[0]
+                    try:
+                        tickets = panel._tickets_state(
+                            guild_id,
+                            query.get("status", ["open"])[0],
+                            query.get("search", [""])[0],
+                            query.get("category", [""])[0],
+                        )
+                    except (sqlite3.Error, ValueError):
+                        log.exception("Could not read ticket dashboard")
+                        self._json(500, {"error": "Tickets could not be loaded."})
+                    else:
+                        self._json(200, tickets)
+                elif path == "/api/tickets/transcript":
+                    if self._authorized() is None:
+                        return
+                    query = parse_qs(urlsplit(self.path).query)
+                    guild_id = query.get("guild_id", [""])[0]
+                    ticket_id = query.get("ticket_id", [""])[0]
+                    if not guild_id.isdecimal() or not ticket_id.isdecimal():
+                        self._json(400, {"error": "Choose a valid ticket."})
+                        return
+                    if panel.client.get_guild(int(guild_id)) is None:
+                        self._json(404, {"error": "That server is not available to the bot."})
+                        return
+                    try:
+                        ticket = find_ticket_by_id(
+                            panel.db_path, int(guild_id), int(ticket_id),
+                        )
+                        transcript = (
+                            get_ticket_transcript(panel.db_path, int(ticket_id)) if ticket else None
+                        )
+                    except sqlite3.Error:
+                        log.exception("Could not read ticket transcript")
+                        self._json(500, {"error": "The transcript could not be loaded."})
+                        return
+                    if transcript is None:
+                        self._json(404, {"error": "No saved transcript is available."})
+                    else:
+                        self._json(200, {"ticket_id": int(ticket_id), "transcript": transcript})
                 else:
                     self._json(404, {"error": "Not found."})
 
@@ -367,6 +417,39 @@ class WebPanel:
                         self._json(400, {"error": str(exc)})
                     else:
                         self._json(200, {"sent": True})
+                elif path == "/api/tickets/action":
+                    session = self._require_write_auth()
+                    if session is None:
+                        return
+                    guild_id = body.get("guild_id")
+                    ticket_id = body.get("ticket_id")
+                    action = body.get("action")
+                    if (not isinstance(guild_id, str) or not guild_id.isdecimal()
+                            or not isinstance(ticket_id, str) or not ticket_id.isdecimal()):
+                        self._json(400, {"error": "Choose a valid ticket."})
+                        return
+                    try:
+                        payload = panel._validate_ticket_action(action, body)
+                    except ValueError as exc:
+                        self._json(400, {"error": str(exc)})
+                        return
+                    future = asyncio.run_coroutine_threadsafe(
+                        panel._manage_ticket(
+                            int(guild_id), int(ticket_id), str(action), payload,
+                        ),
+                        panel.client.loop)
+                    try:
+                        future.result(timeout=30)
+                    except TimeoutError:
+                        self._json(502, {"error": "The ticket action timed out."})
+                    except (discord.HTTPException, ValueError) as exc:
+                        self._json(400 if isinstance(exc, ValueError) else 502,
+                                   {"error": str(exc) or "Discord could not update that ticket."})
+                    except sqlite3.Error:
+                        log.exception("Could not persist ticket action")
+                        self._json(500, {"error": "The ticket update could not be saved."})
+                    else:
+                        self._json(200, {"updated": True})
                 else:
                     self._json(404, {"error": "Not found."})
 
@@ -533,6 +616,70 @@ class WebPanel:
             "level_rewards": level_rewards,
             "self_roles": self_roles,
         }
+
+    def _tickets_state(
+        self, guild_id: str, status: str, search: str, category: str,
+    ) -> dict[str, Any]:
+        if not guild_id.isdecimal():
+            return {"tickets": [], "categories": []}
+        if status not in {"open", "closed", "all"}:
+            raise ValueError("Choose a valid ticket status.")
+        guild = self.client.get_guild(int(guild_id))
+        if guild is None:
+            raise ValueError("Choose a server available to the bot.")
+        tickets = list_tickets(
+            self.db_path, int(guild_id), status=status, search=search[:100],
+            category=category[:50],
+        )
+        for ticket in tickets:
+            member = guild.get_member(int(ticket["opener_id"]))
+            channel = guild.get_channel(int(ticket["channel_id"]))
+            ticket["opener_name"] = member.display_name if member else "Former member"
+            ticket["channel_name"] = channel.name if channel else ""
+            ticket["ticket_id"] = int(ticket["ticket_id"])
+            ticket["channel_id"] = str(ticket["channel_id"])
+            ticket["opener_id"] = str(ticket["opener_id"])
+            if ticket["claimed_by"] is not None:
+                ticket["claimed_by"] = str(ticket["claimed_by"])
+        return {
+            "tickets": tickets,
+            "categories": list_ticket_categories(self.db_path, int(guild_id)),
+        }
+
+    @staticmethod
+    def _validate_ticket_action(action: Any, body: dict[str, Any]) -> dict[str, str]:
+        if not isinstance(action, str):
+            raise ValueError("Choose a supported ticket action.")
+        if action in {"claim", "release", "close"}:
+            return {}
+        if action == "rename":
+            name = body.get("name")
+            if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100:
+                raise ValueError("Ticket names must contain 1 to 100 characters.")
+            if not name.strip().isascii() or not all(
+                char.isalnum() or char == "-" for char in name.strip()
+            ):
+                raise ValueError("Use only letters, numbers, and hyphens in ticket names.")
+            return {"name": name.strip().lower()}
+        if action in {"add_member", "remove_member"}:
+            member_id = body.get("member_id")
+            if not isinstance(member_id, str) or not member_id.isdecimal():
+                raise ValueError("Enter a valid Discord member ID.")
+            return {"member_id": member_id}
+        if action == "reply":
+            content = body.get("content")
+            if not isinstance(content, str) or not 1 <= len(content.strip()) <= 2000:
+                raise ValueError("Replies must contain 1 to 2,000 characters.")
+            return {"content": content.strip()}
+        raise ValueError("That ticket action is not supported.")
+
+    async def _manage_ticket(
+        self, guild_id: int, ticket_id: int, action: str, payload: dict[str, str],
+    ) -> None:
+        manager = getattr(self.client, "manage_ticket", None)
+        if manager is None:
+            raise ValueError("Ticket management is not available.")
+        await manager(guild_id, ticket_id, action, payload)
 
     async def _send_announcement(
         self, guild_id: int, channel_id: int, title: str, message: str,
