@@ -523,10 +523,12 @@ def register_community_features(
                     with connect_db(db_path) as conn:
                         conn.execute("DELETE FROM community_temp_voice WHERE channel_id=?", (before.channel.id,))
 
-    client.add_listener(on_ready, "on_ready")
-    client.add_listener(on_message, "on_message")
-    client.add_listener(on_member_join, "on_member_join")
-    client.add_listener(on_voice_state_update, "on_voice_state_update")
+    # discord.Client uses event handlers rather than commands.Bot.add_listener.
+    # Export callbacks so the application's @client.event handlers can dispatch to them.
+    setattr(client, "_community_on_ready", on_ready)
+    setattr(client, "_community_on_message", on_message)
+    setattr(client, "_community_on_member_join", on_member_join)
+    setattr(client, "_community_on_voice_state_update", on_voice_state_update)
 
     # Leveling commands
     levels = app_commands.Group(name="levels", description="XP, levels, leaderboards and level rewards.")
