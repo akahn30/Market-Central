@@ -56,6 +56,11 @@ class CommunityFeatureTests(unittest.TestCase):
     def test_feature_commands_serialize(self) -> None:
         client = discord.Client(intents=discord.Intents.none())
         tree = app_commands.CommandTree(client)
+        # Match production: the core bot registers moderation first, then community
+        # features extend that same group with additional subcommands.
+        tree.add_command(app_commands.Group(
+            name="moderation", description="Basic server moderation."
+        ))
         register_community_features(
             client, tree, self.db_path, "Market Central",
             lambda title, description="", color=discord.Color.blurple(): discord.Embed(

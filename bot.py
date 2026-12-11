@@ -372,7 +372,6 @@ intents.message_content = MESSAGE_CONTENT_INTENT
 client = MarketCentralClient(intents=intents)
 tree = app_commands.CommandTree(client)
 register_marketplace_commands(tree, client, DB_PATH, BRAND, make_embed, GREEN, PURPLE)
-register_community_features(client, tree, DB_PATH, BRAND, make_embed, GREEN, PURPLE, RED)
 
 
 @tree.command(name="ping", description="Check whether Market Central is responding.")
@@ -641,6 +640,8 @@ async def timeout(interaction: discord.Interaction, member: discord.Member,
 
 
 tree.add_command(moderation)
+
+register_community_features(client, tree, DB_PATH, BRAND, make_embed, GREEN, PURPLE, RED)
 
 
 @client.event
