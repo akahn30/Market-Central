@@ -48,6 +48,8 @@
       <nav aria-label="Main navigation">
         <a class="nav-link active" href="#overview" aria-current="page"><span class="nav-icon">•</span> Overview</a>
         <a class="nav-link" href="#live-chat"><span class="nav-icon">≡</span> Live chat</a>
+        <a class="nav-link" href="#community-hub"><span class="nav-icon">✦</span> Community hub</a>
+        <a class="nav-link" href="#engagement"><span class="nav-icon">★</span> XP &amp; roles</a>
         <a class="nav-link" href="#controls"><span class="nav-icon">+</span> Bot controls</a>
       </nav>
       <div class="sidebar-bottom">
@@ -136,6 +138,117 @@
             </form>
           </section>
         </div>
+
+        <section id="community-hub" class="panel community-panel" aria-labelledby="community-title">
+          <div class="community-heading">
+            <div>
+              <h2 id="community-title">Help the community join in</h2>
+              <p>Share a starter, ask a clear question, or find people to build with.</p>
+            </div>
+            <span class="community-safety">Mentions are disabled</span>
+          </div>
+          <div class="community-types" role="group" aria-label="Community post type">
+            <button class="community-type" type="button" data-community-type="prompt" aria-pressed="true">Conversation starter</button>
+            <button class="community-type" type="button" data-community-type="question" aria-pressed="false">Ask the community</button>
+            <button class="community-type" type="button" data-community-type="collaboration" aria-pressed="false">Find collaborators</button>
+            <button class="community-type" type="button" data-community-type="introduction" aria-pressed="false">Introduction prompt</button>
+            <button class="community-type" type="button" data-community-type="announcement" aria-pressed="false">Announcement</button>
+          </div>
+          <div class="community-builder">
+            <div class="community-fields">
+              <div data-community-fields="prompt">
+                <p class="field-label">Conversation starter</p>
+                <div class="prompt-card">
+                  <p id="community-prompt-text"></p>
+                  <button id="community-next-prompt" class="text-button" type="button">Choose another</button>
+                </div>
+              </div>
+              <div class="community-fieldset" data-community-fields="question" hidden>
+                <label for="community-question">What would you like to ask?</label>
+                <textarea id="community-question" class="community-input" maxlength="400" rows="3"
+                          placeholder="What are you trying to decide, understand, or solve?"></textarea>
+                <label for="community-context">Helpful context <span>Optional</span></label>
+                <textarea id="community-context" class="community-input" maxlength="700" rows="3"
+                          placeholder="What have you tried, and what kind of answer would help?"></textarea>
+              </div>
+              <div class="community-fieldset" data-community-fields="collaboration" hidden>
+                <label for="community-project">Project or idea</label>
+                <textarea id="community-project" class="community-input" maxlength="400" rows="2"
+                          placeholder="What are you working on?"></textarea>
+                <label for="community-looking-for">What help would be useful?</label>
+                <textarea id="community-looking-for" class="community-input" maxlength="500" rows="2"
+                          placeholder="People, feedback, skills, or resources"></textarea>
+                <label for="community-skills">Skills and topics <span>Optional</span></label>
+                <input id="community-skills" class="community-input" maxlength="300"
+                       placeholder="Tools, interests, or areas of experience">
+              </div>
+              <div class="community-fieldset" data-community-fields="introduction" hidden>
+                <label for="community-introduction">Introduction prompt</label>
+                <textarea id="community-introduction" class="community-input" maxlength="900" rows="5">Say hello if you'd like: what are you interested in, what are you working on, or how can the community help? Share only what you're comfortable sharing.</textarea>
+                <p class="field-hint">Introductions are optional. Never ask members to share private information.</p>
+              </div>
+              <div class="community-fieldset" data-community-fields="announcement" hidden>
+                <label for="community-announcement-title">Announcement title</label>
+                <input id="community-announcement-title" class="community-input" maxlength="200"
+                       placeholder="A short, clear headline">
+                <label for="community-announcement-message">Announcement</label>
+                <textarea id="community-announcement-message" class="community-input" maxlength="3500" rows="5"
+                          placeholder="Share the update, event, or important information."></textarea>
+                <p class="field-hint">Posts as a branded embed. Mentions are disabled.</p>
+              </div>
+            </div>
+            <aside class="community-preview" aria-label="Message preview">
+              <div class="preview-topline">
+                <span>Preview</span>
+                <span id="community-character-count">0 / 2,000</span>
+              </div>
+              <div class="preview-author">
+                <span class="preview-avatar" aria-hidden="true">M</span>
+                <div><strong>Market Central</strong><span id="community-preview-channel">Choose a channel</span></div>
+              </div>
+              <h3 id="community-preview-title">Conversation starter</h3>
+              <p id="community-preview-message" class="preview-message"></p>
+            </aside>
+          </div>
+          <div class="community-publish-row">
+            <div class="community-channel-field">
+              <label for="community-channel-select">Post to</label>
+              <select id="community-channel-select" required></select>
+            </div>
+            <button id="community-publish" class="button button-primary" type="button" disabled>Publish post</button>
+          </div>
+          <p id="community-status" class="community-status" role="status"></p>
+        </section>
+
+        <section id="engagement" class="panel engagement-panel" aria-labelledby="engagement-title">
+          <div class="engagement-heading">
+            <div>
+              <h2 id="engagement-title">XP, check-ins &amp; roles</h2>
+              <p>See who is taking part and which community roles members can earn or choose.</p>
+            </div>
+            <span id="levels-enabled-state" class="levels-state">Leveling not set up</span>
+          </div>
+          <div class="engagement-metrics">
+            <article><span>Members with XP</span><strong id="xp-member-count">0</strong></article>
+            <article><span>Total XP earned</span><strong id="xp-total">0</strong></article>
+            <article><span>Daily check-ins today</span><strong id="daily-checkin-count">0</strong></article>
+          </div>
+          <div class="engagement-lists">
+            <section aria-labelledby="xp-leaderboard-title">
+              <h3 id="xp-leaderboard-title">XP leaderboard</h3>
+              <ol id="xp-leaderboard" class="engagement-list"></ol>
+            </section>
+            <section aria-labelledby="level-rewards-title">
+              <h3 id="level-rewards-title">Earnable level roles</h3>
+              <ul id="level-rewards" class="engagement-list"></ul>
+            </section>
+            <section aria-labelledby="self-roles-title">
+              <h3 id="self-roles-title">Self-assignable roles</h3>
+              <ul id="self-roles" class="engagement-list"></ul>
+            </section>
+          </div>
+          <p class="engagement-help">Members claim daily XP with <code>/daily</code>. Staff can set up leveling with <code>/levels setup</code>, rewards with <code>/levels reward</code>, and safe role menus with <code>/roles allow</code> and <code>/roles menu</code>.</p>
+        </section>
 
         <section class="panel system-panel" aria-labelledby="system-title">
           <div class="panel-heading">
