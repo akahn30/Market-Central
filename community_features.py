@@ -27,7 +27,8 @@ CONFIG_COLUMNS = {
     "levels_enabled", "levels_channel_id", "referral_channel_id", "voice_trigger_id",
     "voice_category_id", "voice_user_limit", "mod_log_channel_id", "automod_enabled",
     "partner_channel_id", "directory_channel_id", "directory_invite",
-    "directory_description", "directory_last_bump",
+    "directory_description", "directory_last_bump", "onboarding_role_id",
+    "intro_channel_id",
 }
 
 
@@ -90,7 +91,9 @@ def init_community_db(db_path: str | Path) -> None:
                 directory_channel_id INTEGER,
                 directory_invite TEXT,
                 directory_description TEXT,
-                directory_last_bump TEXT
+                directory_last_bump TEXT,
+                onboarding_role_id INTEGER,
+                intro_channel_id INTEGER
             );
             CREATE TABLE IF NOT EXISTS community_levels(
                 guild_id INTEGER NOT NULL,
@@ -160,6 +163,10 @@ def init_community_db(db_path: str | Path) -> None:
                 UNIQUE(guild_id,name)
             );
         """)
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(community_config)")}
+        for column in ("onboarding_role_id", "intro_channel_id"):
+            if column not in columns:
+                conn.execute(f"ALTER TABLE community_config ADD COLUMN {column} INTEGER")
 
 
 def get_config(db_path: str | Path, guild_id: int) -> dict[str, Any]:
@@ -268,6 +275,129 @@ def register_community_features(
     """Attach first-party community commands and gateway listeners to the bot."""
     init_community_db(db_path)
     invite_cache: dict[int, dict[str, int]] = {}
+
+    class CommunityOnboardingView(discord.ui.View):
+        def __init__(self) -> None:
+            super().__init__(timeout=None)
+
+        @discord.ui.button(
+            label="Get started",
+            style=discord.ButtonStyle.success,
+            custom_id="marketcentral:community:onboarding",
+        )
+        async def get_started(
+            self, interaction: discord.Interaction, button: discord.ui.Button,
+        ) -> None:
+            guild = interaction.guild
+            if guild is None or not isinstance(interaction.user, discord.Member):
+                await interaction.response.send_message(
+                    "Use this button inside the server.", ephemeral=True,
+                )
+                return
+            settings = get_config(db_path, guild.id)
+            role = guild.get_role(settings.get("onboarding_role_id") or 0)
+            if role is None or not role_is_safe_for_self_assign(role, guild):
+                await interaction.response.send_message(
+                    "The welcome role is unavailable. Please contact a server moderator.",
+                    ephemeral=True,
+                )
+                return
+            if role not in interaction.user.roles:
+                try:
+                    await interaction.user.add_roles(role, reason="Community onboarding")
+                except discord.Forbidden:
+                    await interaction.response.send_message(
+                        "I can't add the welcome role yet. A moderator needs to move my role above it.",
+                        ephemeral=True,
+                    )
+                    return
+                except discord.HTTPException:
+                    log.exception("Could not assign onboarding role in guild %s", guild.id)
+                    await interaction.response.send_message(
+                        "Discord couldn't assign your role. Please try again later.",
+                        ephemeral=True,
+                    )
+                    return
+            message = f"You're all set — welcome to **{guild.name}**!"
+            intro_channel = guild.get_channel(settings.get("intro_channel_id") or 0)
+            if isinstance(intro_channel, discord.TextChannel):
+                message += f"\nSay hello in {intro_channel.mention} when you're ready."
+            await interaction.response.send_message(message, ephemeral=True)
+
+    client.add_view(CommunityOnboardingView())
+
+    community = app_commands.Group(
+        name="community", description="Configure a welcoming community experience.",
+    )
+
+    @community.command(name="setup", description="Post a welcome panel for new community members.")
+    @app_commands.default_permissions(manage_guild=True)
+    async def community_setup(
+        interaction: discord.Interaction,
+        member_role: discord.Role,
+        intro_channel: discord.TextChannel | None = None,
+    ) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message(
+                "Run this command inside a server.", ephemeral=True,
+            )
+            return
+        if not role_is_safe_for_self_assign(member_role, guild):
+            await interaction.response.send_message(
+                "Choose a regular member role below Market Central's highest role. "
+                "Managed or elevated roles can't be used.",
+                ephemeral=True,
+            )
+            return
+        target = interaction.channel
+        if not isinstance(target, discord.TextChannel):
+            await interaction.response.send_message(
+                "Post the welcome panel from a text channel.", ephemeral=True,
+            )
+            return
+        set_config(
+            db_path, guild.id,
+            onboarding_role_id=member_role.id,
+            intro_channel_id=intro_channel.id if intro_channel else None,
+        )
+        card = make_embed(
+            f"Welcome to {guild.name}",
+            "Read the server rules, then select **Get started** to receive your member role.",
+            purple,
+        )
+        if intro_channel:
+            card.add_field(
+                name="Meet the community",
+                value=f"Introduce yourself in {intro_channel.mention} whenever you're ready.",
+                inline=False,
+            )
+        card.set_footer(text=f"{brand} · Community onboarding")
+        try:
+            await target.send(
+                embed=card,
+                view=CommunityOnboardingView(),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                "I need permission to send messages and embeds in this channel.",
+                ephemeral=True,
+            )
+            return
+        except discord.HTTPException:
+            log.exception("Could not post onboarding panel in guild %s", guild.id)
+            await interaction.response.send_message(
+                "Discord couldn't post the welcome panel. Please try again later.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_message(
+            "Welcome panel posted. New members can use it to receive the member role.",
+            ephemeral=True,
+        )
+
+    tree.add_command(community)
 
     async def on_ready() -> None:
         # Invite snapshots are refreshed after every reconnect, without touching user data.

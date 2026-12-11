@@ -5,6 +5,7 @@ Market Central is the first-party Discord community and marketplace bot. It cons
 ## Features
 - Marketplace listings, seller profiles, buyer-confirmed sales, reviews, favorites and human-reviewed reports.
 - Welcome messages and branded embeds.
+- Persistent onboarding panels with a safe member-role button and optional introductions channel.
 - Private support tickets, persistent panels and transcript logs.
 - Moderation: purge, timeout, warnings, kick, ban, staff logs and a conservative repeat-message flood guard.
 - XP leveling, leaderboards and safe level role rewards.

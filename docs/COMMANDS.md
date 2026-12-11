@@ -13,6 +13,7 @@
 - `/listing create`, `/listing browse`, `/listing view listing_id`, `/listing edit listing_id`, `/listing close listing_id`, `/listing favorite listing_id`, `/listing favorites`, `/listing report listing_id reason [details]`, `/listing mark-sold listing_id buyer`, `/listing confirm-sale listing_id`.
 
 ## Community and leveling (Arcane replacement)
+- `/community setup member_role [intro_channel]` - Post a persistent onboarding panel in the current channel. The button assigns the configured safe member role; optionally direct new members to an introductions channel.
 - `/levels setup channel` - Enable XP and choose the level-up announcement channel.
 - `/levels disable` - Stop XP collection without deleting existing progress.
 - `/levels profile [member]`, `/levels leaderboard`.
@@ -38,6 +39,7 @@
 ## Self-assign roles
 - `/roles allow role`, `/roles remove role`, `/roles menu [channel]`.
 - Only staff-approved roles without Administrator, Manage Server, Manage Roles, Manage Channels, moderation, or webhook permissions may be offered.
+- The onboarding role must also be a regular, non-managed role below Market Central's highest role.
 
 ## Partnerships and directory (Automator / in-server bump replacement)
 - `/partners setup channel`, `/partners add name invite description`, `/partners remove name`, `/partners list`.
