@@ -18,6 +18,9 @@ from marketplace import (
     init_marketplace_db,
     list_favorites,
     list_pending_reports,
+    list_pending_expired_card_updates,
+    mark_listing_card_synced,
+    review_report,
     register_seller,
     report_listing,
     request_seller_verification,
@@ -91,6 +94,25 @@ class MarketplaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             report_listing(self.db_path, 100, listing_id, 302, "Repeated report")
 
+    def test_existing_database_migrates_card_sync_column(self) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("ALTER TABLE market_listings DROP COLUMN card_sync_pending")
+            before = {row[1] for row in conn.execute("PRAGMA table_info(market_listings)")}
+        self.assertNotIn("card_sync_pending", before)
+        init_marketplace_db(self.db_path)
+        with sqlite3.connect(self.db_path) as conn:
+            after = {row[1] for row in conn.execute("PRAGMA table_info(market_listings)")}
+        self.assertIn("card_sync_pending", after)
+
+    def test_reviewing_reports_remain_in_staff_queue(self) -> None:
+        listing = self.create()
+        report_id = report_listing(self.db_path, 100, listing["listing_id"], 302,
+                                   "Suspicious link", "Needs manual review")
+        review_report(self.db_path, 100, report_id, 303, "reviewing", "Checking evidence")
+        queue = list_pending_reports(self.db_path, 100)
+        self.assertEqual(len(queue), 1)
+        self.assertEqual(queue[0]["status"], "reviewing")
+
     def test_validation_and_seller_restrictions(self) -> None:
         with self.assertRaises(ValueError):
             create_listing(self.db_path, 100, 200, "Bad", "Graphics", "-1", "Nope")
@@ -113,8 +135,16 @@ class MarketplaceTests(unittest.TestCase):
         expired = expire_listings(self.db_path, 100)
         self.assertEqual(len(expired), 1)
         self.assertEqual(expired[0]["status"], "expired")
+        self.assertEqual(expired[0]["card_sync_pending"], 1)
         self.assertEqual(search_listings(self.db_path, 100), [])
         self.assertEqual(get_listing(self.db_path, 100, listing["listing_id"])["status"], "expired")
+        self.assertEqual(len(list_pending_expired_card_updates(self.db_path, 100)), 0,
+                         "Listings without a published Discord card do not need a retry")
+        set_listing_message(self.db_path, 100, listing["listing_id"], 300, 400)
+        pending = list_pending_expired_card_updates(self.db_path, 100)
+        self.assertEqual(len(pending), 1)
+        self.assertTrue(mark_listing_card_synced(self.db_path, 100, listing["listing_id"]))
+        self.assertEqual(list_pending_expired_card_updates(self.db_path, 100), [])
 
     def test_listing_message_link_requires_existing_listing(self) -> None:
         listing = self.create()

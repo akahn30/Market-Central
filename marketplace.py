@@ -82,6 +82,7 @@ def init_marketplace_db(db_path: str | Path) -> None:
                 views INTEGER NOT NULL DEFAULT 0,
                 channel_id INTEGER,
                 message_id INTEGER,
+                card_sync_pending INTEGER NOT NULL DEFAULT 0,
                 CHECK(status IN ('draft','active','pending_sale','sold','archived','expired')),
                 CHECK(price_cents >= 0)
             );
@@ -154,6 +155,9 @@ def init_marketplace_db(db_path: str | Path) -> None:
             CREATE INDEX IF NOT EXISTS market_audit_recent_idx
                 ON market_audit_events(guild_id,created_at);
         """)
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(market_listings)")}
+        if "card_sync_pending" not in columns:
+            conn.execute("ALTER TABLE market_listings ADD COLUMN card_sync_pending INTEGER NOT NULL DEFAULT 0")
 
 
 def set_market_channel(db_path: str | Path, guild_id: int, channel_id: int, actor_id: int = 0) -> None:
@@ -458,7 +462,7 @@ def expire_listings(db_path: str | Path, guild_id: int) -> list[dict[str, Any]]:
         ).fetchall()
         expired = [dict(row) for row in rows]
         conn.execute(
-            "UPDATE market_listings SET status='expired',updated_at=? "
+            "UPDATE market_listings SET status='expired',card_sync_pending=1,updated_at=? "
             "WHERE guild_id=? AND status='active' AND expires_at IS NOT NULL AND expires_at<=?",
             (now, guild_id, now),
         )
@@ -467,7 +471,30 @@ def expire_listings(db_path: str | Path, guild_id: int) -> list[dict[str, Any]]:
     for row in expired:
         row["status"] = "expired"
         row["updated_at"] = now
+        row["card_sync_pending"] = 1
     return expired
+
+
+def list_pending_expired_card_updates(db_path: str | Path, guild_id: int,
+                                       limit: int = 100) -> list[dict[str, Any]]:
+    """Return expired listings whose public Discord message still needs an update."""
+    with _connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM market_listings WHERE guild_id=? AND status='expired' "
+            "AND card_sync_pending=1 AND channel_id IS NOT NULL AND message_id IS NOT NULL "
+            "ORDER BY updated_at ASC LIMIT ?",
+            (guild_id, max(1, min(int(limit), 500))),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def mark_listing_card_synced(db_path: str | Path, guild_id: int, listing_id: int) -> bool:
+    with _connection(db_path) as conn:
+        cursor = conn.execute(
+            "UPDATE market_listings SET card_sync_pending=0 WHERE guild_id=? AND listing_id=?",
+            (guild_id, listing_id),
+        )
+        return cursor.rowcount == 1
 
 
 def search_listings(db_path: str | Path, guild_id: int, query: str | None = None,
@@ -581,7 +608,8 @@ def list_pending_reports(db_path: str | Path, guild_id: int, limit: int = 10) ->
         rows = conn.execute(
             "SELECT r.*,l.title AS listing_title,l.status AS listing_status "
             "FROM listing_reports r JOIN market_listings l ON l.listing_id=r.listing_id "
-            "WHERE r.guild_id=? AND r.status='pending' ORDER BY r.created_at ASC LIMIT ?",
+            "WHERE r.guild_id=? AND r.status IN ('pending','reviewing') "
+            "ORDER BY r.created_at ASC LIMIT ?",
             (guild_id, max(1, min(limit, 25))),
         ).fetchall()
     return [dict(row) for row in rows]

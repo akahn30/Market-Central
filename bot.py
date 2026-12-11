@@ -9,7 +9,8 @@ import discord
 from discord import app_commands
 from dotenv import load_dotenv
 from marketplace import init_marketplace_db
-from marketplace_discord import register_marketplace_commands, start_marketplace_expiry_task
+from marketplace_discord import (register_marketplace_commands, start_marketplace_expiry_task,
+                                 stop_marketplace_expiry_task)
 
 load_dotenv()
 BRAND = os.getenv("BRAND_NAME", "Market Central").strip() or "Market Central"
@@ -349,6 +350,10 @@ class MarketCentralClient(discord.Client):
                 log.info("Synced %d global commands.", len(synced))
         except (ValueError, discord.DiscordException):
             log.exception("Command sync failed")
+
+    async def close(self) -> None:
+        await stop_marketplace_expiry_task(self)
+        await super().close()
 
     async def on_ready(self) -> None:
         if self.user:

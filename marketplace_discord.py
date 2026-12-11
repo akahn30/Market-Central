@@ -26,6 +26,8 @@ from marketplace import (
     increment_listing_views,
     list_favorites,
     list_pending_reports,
+    list_pending_expired_card_updates,
+    mark_listing_card_synced,
     register_seller,
     report_listing,
     request_seller_verification,
@@ -40,6 +42,8 @@ from marketplace import (
     validate_image_url,
 )
 
+
+logger = logging.getLogger("market_central.marketplace")
 
 def register_marketplace_commands(
     tree: app_commands.CommandTree,
@@ -89,6 +93,7 @@ def register_marketplace_commands(
         try:
             message = await channel.fetch_message(int(message_id))
             await message.edit(embed=listing_embed(listing))
+            mark_listing_card_synced(db_path, guild.id, int(listing["listing_id"]))
             return True
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             return False
@@ -191,7 +196,7 @@ def register_marketplace_commands(
         card.add_field(name="Saved listings", value=str(stats["favorites"]), inline=True)
         await interaction.response.send_message(embed=card, ephemeral=True)
 
-    @market.command(name="reports", description="Review pending marketplace reports. No automatic accusations are made.")
+    @market.command(name="reports", description="Review open marketplace reports. No automatic accusations are made.")
     @app_commands.default_permissions(manage_guild=True)
     async def market_reports(interaction: discord.Interaction) -> None:
         if interaction.guild is None or not is_manager(interaction):
@@ -201,11 +206,12 @@ def register_marketplace_commands(
         if not reports:
             await interaction.response.send_message("There are no pending marketplace reports.", ephemeral=True)
             return
-        card = make_embed("🛡️ Pending marketplace reports", "Reports are unverified claims. Review evidence before taking action.", purple)
+        card = make_embed("🛡️ Open marketplace reports", "Pending and in-review reports are unverified claims. Review evidence before taking action.", purple)
         for report in reports:
             card.add_field(
                 name=f"Report #{report['report_id']} · Listing #{report['listing_id']} · {report['listing_title'][:80]}",
-                value=(f"Reporter: <@{report['reporter_id']}> · Seller: <@{report['seller_id']}>\n"
+                value=(f"Status: {str(report['status']).title()}\n"
+                       f"Reporter: <@{report['reporter_id']}> · Seller: <@{report['seller_id']}>\n"
                        f"Reason: {str(report['reason'])[:120]}\n"
                        f"Details: {(report['details'] or 'No additional details')[:320]}"),
                 inline=False,
@@ -602,25 +608,44 @@ def register_marketplace_commands(
 
 async def start_marketplace_expiry_task(client: discord.Client, db_path: str | Path,
                                        update_listing_callback: Any) -> None:
-    """Start a resilient hourly job that archives expired listings and updates their cards."""
+    """Start a resilient hourly job that archives expirations and retries stale cards."""
     task = getattr(client, "_marketplace_expiry_task", None)
     if task is not None and not task.done():
         return
 
     async def runner() -> None:
-        logger = logging.getLogger("market_central.marketplace")
         await client.wait_until_ready()
         while not client.is_closed():
             for guild in client.guilds:
                 try:
-                    expired = expire_listings(db_path, guild.id)
-                    for listing in expired:
+                    expire_listings(db_path, guild.id)
+                    # Failed updates remain flagged in SQLite and are retried on later sweeps.
+                    pending = list_pending_expired_card_updates(db_path, guild.id)
+                    for listing in pending:
                         try:
-                            await update_listing_callback(guild, listing)
+                            synced = await update_listing_callback(guild, listing)
+                            if not synced:
+                                logger.warning("Expired listing card remains pending for listing %s",
+                                               listing.get("listing_id"))
                         except discord.HTTPException:
                             logger.exception("Could not update expired listing %s", listing.get("listing_id"))
+                        except Exception:
+                            logger.exception("Unexpected expired-card sync failure for listing %s",
+                                             listing.get("listing_id"))
                 except Exception:
                     logger.exception("Marketplace expiry sweep failed for guild %s", guild.id)
             await asyncio.sleep(3600)
 
     setattr(client, "_marketplace_expiry_task", asyncio.create_task(runner()))
+
+
+async def stop_marketplace_expiry_task(client: discord.Client) -> None:
+    """Cancel and await the expiry task during graceful bot shutdown."""
+    task = getattr(client, "_marketplace_expiry_task", None)
+    if task is None or task.done():
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
