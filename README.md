@@ -1,6 +1,13 @@
 # Market Central
 
+<p align="center">
+  <img src="docs/branding/hero-dark.svg#gh-dark-mode-only" alt="Market Central — Marketplace and community workflows." width="100%">
+  <img src="docs/branding/hero-light.svg#gh-light-mode-only" alt="Market Central — Marketplace and community workflows." width="100%">
+</p>
+
 Market Central is the first-party Discord community and marketplace bot. It consolidates core features that were previously split across welcome, ticket, moderation, leveling, referral, temporary voice, partnership and directory bots.
+
+[Features](#features) · [Setup](#setup) · [Project boundaries](#deliberate-boundaries) · [Artwork](docs/branding/README.md)
 
 ## Features
 - Marketplace listings, seller profiles, buyer-confirmed sales, reviews, favorites and human-reviewed reports.
@@ -38,3 +45,4 @@ Market Central does not process payments, hold funds, provide escrow, guarantee 
 Social-feed alerts for Twitch, YouTube, X, and TikTok and music playback are not included: they need provider-specific API access/credentials or a separate supported audio backend. Market Central does not claim to implement or post to those services.
 
 See [docs/SETUP.md](docs/SETUP.md), [docs/COMMANDS.md](docs/COMMANDS.md), [docs/FULL_BOT_REPLACEMENT.md](docs/FULL_BOT_REPLACEMENT.md) and [docs/SECURITY.md](docs/SECURITY.md).
+

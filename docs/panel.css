@@ -328,3 +328,24 @@ ul.engagement-list { padding-left: 0; list-style: none; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; }
 }
+
+/* Presentation refinements for the operations workspace. */
+:root { --ink:#102129; --ink-raised:#152a34; --surface:#1a313b; --surface-soft:#203a45;
+  --line:#34515d; --text:#eff8fa; --muted:#b0c3ca; --faint:#89a1aa; --mint:#82d9bd; }
+.sidebar { background:#142630; border-color:var(--line); }
+.topbar { background:#102129f2; border-color:var(--line); }
+.stat-card, .panel { background:var(--ink-raised); border:1px solid var(--line); border-radius:12px; }
+.stat-card { padding:18px 20px; }
+.page-intro h1 { font-weight:680; letter-spacing:-.05em; }
+.panel-heading { border-bottom:1px solid var(--line); }
+.nav-link { border-radius:8px; }
+.nav-link.active { background:#24483e; color:var(--mint); }
+.login-art { background:#132b34; }
+.login-art::before {
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Cpath d='M27 22h56l17 17v67H27Z M83 22v19h17 M40 54h46 M40 67h32 M40 80h24' fill='none' stroke='%2382d9bd' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"),
+    linear-gradient(#34515d55 1px,transparent 1px),linear-gradient(90deg,#34515d55 1px,transparent 1px);
+  background-size:min(32%,220px) auto,32px 32px,32px 32px;
+  background-position:center,center,center; background-repeat:no-repeat,repeat,repeat;
+}
+.login-art::after, .login-art .orbit { display:none; }
+@media(max-width:800px) { .stat-card { padding:14px; } }
