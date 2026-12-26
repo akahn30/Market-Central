@@ -1,5 +1,9 @@
 # Market Central
 
+## Start here
+
+Use [Setup](#setup) to prepare the bot. The feature list below describes the community and marketplace workflows. For changes, read the [contribution guide](CONTRIBUTING.md) and review the [changelog](CHANGELOG.md).
+
 Market Central is the first-party Discord community and marketplace bot. It consolidates core features that were previously split across welcome, ticket, moderation, leveling, referral, temporary voice, partnership and directory bots.
 
 ## Features
