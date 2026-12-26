@@ -1,17 +1,29 @@
 # Market Central
 
-## Start here
+**A Discord community and marketplace bot.** Market Central brings listings, support tickets, onboarding and community activities into one project.
 
-Use [Setup](#setup) to prepare the bot. The feature list below describes the community and marketplace workflows. For changes, read the [contribution guide](CONTRIBUTING.md) and review the [changelog](CHANGELOG.md).
+[Setup](#setup) · [Command reference](docs/COMMANDS.md) · [Contribution guide](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
-Market Central is the first-party Discord community and marketplace bot. It consolidates core features that were previously split across welcome, ticket, moderation, leveling, referral, temporary voice, partnership and directory bots.
+## Start with the community workflow
 
-## Features
+| When you need to… | Use |
+| --- | --- |
+| Bring members into the server | Welcome messages, onboarding panels and role menus |
+| Run a marketplace | Listings, seller profiles, buyer-confirmed sales and reviews |
+| Handle a support request | Categorized tickets, staff claims, transcripts and ratings |
+| Plan community activity | Events, reminders, check-ins and leaderboards |
+
+## Feature reference
+
+### Marketplace and support
+
 - Marketplace listings, seller profiles, buyer-confirmed sales, reviews, favorites and human-reviewed reports.
+- Private support tickets with categories, claims, staff actions, durable transcripts, ratings, and a dashboard queue.
+
+### Joining and participating
+
 - Welcome messages and branded embeds.
 - Persistent onboarding panels with a safe member-role button and optional introductions channel.
-- Private support tickets with categories, claims, staff actions, durable transcripts, ratings, and a dashboard queue.
-- Moderation: purge, timeout, warnings, kick, ban, staff logs and a conservative repeat-message flood guard.
 - XP leveling, leaderboards and safe level role rewards.
 - Invite attribution and referral leaderboards.
 - Private temporary voice rooms with owner controls and automatic cleanup.
@@ -21,6 +33,10 @@ Market Central is the first-party Discord community and marketplace bot. It cons
 - Starboard, sticky channel messages, and opt-in per-channel auto-threads.
 - Opt-in birthdays, scheduled community events with reminders, and reusable embed/welcome/rules templates.
 - A server-local virtual coin wallet with daily claims and a coin-flip mini-game.
+
+### Staff operations
+
+- Moderation: purge, timeout, warnings, kick, ban, staff logs and a conservative repeat-message flood guard.
 - Branded webhook creation and announcement embeds.
 - A password-protected web operations panel with live chat, ticket search and management, transcript viewing, announcement publishing, XP activity, check-ins, role visibility, guided community posts, retained event logs, and community analytics.
 
